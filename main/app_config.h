@@ -144,8 +144,17 @@
 #define PSU_MAX_CURRENT              10.0f   /* A */
 #define PSU_MIN_VOLTAGE              0.0f
 #define PSU_MIN_CURRENT              0.0f
-#define PSU_VOLTAGE_STEP             0.01f   /* 寄存器 1LSB = 10mV */
-#define PSU_CURRENT_STEP             0.001f  /* 寄存器 1LSB = 1mA */
+/*
+ * 步进必须是 double 字面量（不要写 0.01f / 0.001f）。
+ *
+ * 这两个值会原样写进 HA discovery 的 step，HA 前端按
+ * "min + n*step" 生成有效值网格来校验输入框。float 字面量转成
+ * double 后是 0.0010000000474974513，900 步 = 0.9000000427，
+ * 于是用户输入 0.9 会被判定为"无效值"，并提示最接近的两个值。
+ * 用 double 才是 0.001。
+ */
+#define PSU_VOLTAGE_STEP             0.01    /* 寄存器 1LSB = 10mV */
+#define PSU_CURRENT_STEP             0.001   /* 寄存器 1LSB = 1mA */
 
 /* 保护阈值可设范围（给 HA 的 config 实体用） */
 #define PSU_OVP_MAX                  32.0f
