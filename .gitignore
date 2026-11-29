@@ -1,0 +1,23 @@
+# 构建产物
+/build/
+*.o
+*.a
+*.out
+*.map
+*.bin
+*.elf
+
+# 组件管理器自动下载的依赖（由 idf_component.yml 还原）
+/managed_components/
+
+# 凭据：只提交 secrets.h.example
+main/secrets.h
+
+# 编辑器 / 系统
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.bak
+*.log
+sdkconfig.old

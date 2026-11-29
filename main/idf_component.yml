@@ -1,0 +1,4 @@
+﻿dependencies:
+  espressif/mqtt: '*'
+  # v6.x 把 cJSON 从核心组件移到了托管组件，必须显式声明
+  espressif/cjson: '^1'
