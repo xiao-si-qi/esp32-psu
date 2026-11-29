@@ -45,8 +45,9 @@ void app_main(void)
     }
 
     ESP_ERROR_CHECK(mqtt_manager_init());
-    ESP_ERROR_CHECK(poller_start());
+    /* 先起 Wi-Fi，再起轮询：轮询任务里要读 RSSI，而 Wi-Fi 驱动必须先初始化 */
     ESP_ERROR_CHECK(wifi_manager_start());
+    ESP_ERROR_CHECK(poller_start());
 
     ESP_LOGI(TAG, "初始化完成");
 }

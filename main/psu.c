@@ -20,6 +20,17 @@ static float s_expected_a = 0.0f;
 float psu_raw_to_volts(uint16_t raw) { return (float)raw / 100.0f; }
 float psu_raw_to_amps(uint16_t raw)  { return (float)raw / 1000.0f; }
 
+float psu_raw_to_celsius(uint16_t raw, bool fahrenheit)
+{
+    /* 温度寄存器是 1 位小数；面板可选 ℃ / ℉（F-C 寄存器 0x0013）。
+     * HA 的 temperature 实体按 ℃ 显示，所以 ℉ 要换算过来。 */
+    float v = (float)raw / 10.0f;
+    if (fahrenheit) {
+        v = (v - 32.0f) * 5.0f / 9.0f;
+    }
+    return v;
+}
+
 uint16_t psu_volts_to_raw(float volts)
 {
     if (volts < 0.0f) volts = 0.0f;
@@ -128,8 +139,11 @@ esp_err_t psu_read_status(psu_status_t *out, modbus_fault_t *fault)
                      + (uint32_t)r[PSU_REG_OUT_M] * 60UL
                      + (uint32_t)r[PSU_REG_OUT_S];
 
-    out->t_in    = psu_raw_to_volts(r[PSU_REG_T_IN]);    /* 1 位小数，÷10 */
-    out->t_ex    = psu_raw_to_volts(r[PSU_REG_T_EX]);
+    /* 温度：1 位小数，且要按 F-C 判断单位 —— 早先误用了 ÷100 的电压换算式，
+     * 结果内部温度显示成 2.68 ℃。 */
+    out->fahrenheit = (r[PSU_REG_FC] != 0);
+    out->t_in    = psu_raw_to_celsius(r[PSU_REG_T_IN], out->fahrenheit);
+    out->t_ex    = psu_raw_to_celsius(r[PSU_REG_T_EX], out->fahrenheit);
     out->key_locked = (r[PSU_REG_LOCK] != 0);
     out->protect = r[PSU_REG_PROTECT];
     out->cc_mode = (r[PSU_REG_CVCC] != 0);

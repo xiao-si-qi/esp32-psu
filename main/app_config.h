@@ -131,9 +131,10 @@
 #define PSU_REG_S_OTP                0x005C  /* RW ÷10 °C 过温保护 */
 #define PSU_REG_S_INI                0x005D  /* RW 0/1 上电是否自动输出 */
 
-/* 一次批量读取的范围：0x0000 ~ 0x0012（含），共 19 个寄存器 */
+/* 一次批量读取的范围：0x0000 ~ 0x0013（含），共 20 个寄存器。
+ * 把 F-C（0x0013）也包含进来，这样每次轮询都知道温度单位是 ℃ 还是 ℉。 */
 #define PSU_BULK_START               PSU_REG_VSET
-#define PSU_BULK_COUNT               19
+#define PSU_BULK_COUNT               20
 
 /* ============================ 量程与限值 ============================
  * 用来给 HA 的 number 实体做上下限，并在写入前再 clamp 一次。

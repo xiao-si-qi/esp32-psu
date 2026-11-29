@@ -4,6 +4,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 
+#include "driver/gpio.h"
 #include "driver/uart.h"
 
 #include "esp_check.h"
@@ -49,8 +50,20 @@ esp_err_t ttl_uart_init(void)
                                      UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE),
                         TAG, "绑定串口引脚失败");
 
-    ESP_LOGI(TAG, "TTL 串口就绪 (UART%d, TX=%d, RX=%d, %d bps, 8N1)",
-             PSU_UART_PORT, PSU_PIN_TX, PSU_PIN_RX, (int)s_baud);
+    /*
+     * 接收脚上拉：没接设备时线是悬空的，噪声会被当成字节，日志里刷一堆
+     * CRC/长度错误，看起来像"对面在乱回"，实际什么都没接。
+     */
+    gpio_set_pull_mode(PSU_PIN_RX, GPIO_PULLUP_ONLY);
+
+    /*
+     * 打印 RX 空闲电平，用来一眼判断接线对不对：
+     *   1 —— 高电平，TTL 空闲态正常
+     *   0 —— 被拉低：TX/RX 接反、对面是 RS485(A/B) 而不是 TTL，或没共地
+     */
+    ESP_LOGI(TAG, "TTL 串口就绪 (UART%d, TX=%d, RX=%d, %d bps, 8N1)，RX 空闲电平=%d",
+             PSU_UART_PORT, PSU_PIN_TX, PSU_PIN_RX, (int)s_baud,
+             gpio_get_level(PSU_PIN_RX));
     return ESP_OK;
 }
 

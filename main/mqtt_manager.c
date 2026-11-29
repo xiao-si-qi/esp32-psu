@@ -78,6 +78,29 @@ static bool publish_raw(const char *topic, const char *payload, int qos, bool re
 
 /* ============================ 状态上报 ============================ */
 
+/* 浮点取整：JSON 里不要出现 6.849999904632568 这种值。
+ * HA 侧还有 suggested_display_precision 控制显示位数，这里先把数据弄干净。 */
+static double rd(double v, int digits)
+{
+    double scale = 1.0;
+    for (int i = 0; i < digits; i++) {
+        scale *= 10.0;
+    }
+    return round(v * scale) / scale;
+}
+
+/* 温度合理性检查：没接的外部传感器常返回 8888（→888.8℃）这类哨兵值，
+ * 直接报给 HA 会画出一条 888℃ 的曲线。超出合理区间就报 null，
+ * HA 侧显示为"未知"，比显示错值好。 */
+static void add_temperature(cJSON *root, const char *key, float celsius)
+{
+    if (celsius < -40.0f || celsius > 150.0f) {
+        cJSON_AddNullToObject(root, key);
+        return;
+    }
+    cJSON_AddNumberToObject(root, key, rd(celsius, 1));
+}
+
 /* 从 app_state 快照构造 state JSON（retained）。用 cJSON 而不是手写 snprintf：
  * 字段多，手写容易漏转义、也容易撞缓冲区。 */
 static char *build_state_json(void)
@@ -94,20 +117,20 @@ static char *build_state_json(void)
     cJSON_AddStringToObject(root, "type", APP_SY_TYPE);
     cJSON_AddStringToObject(root, "agent_fw", esp_app_get_description()->version);
 
-    cJSON_AddNumberToObject(root, "v_set", st.v_set);
-    cJSON_AddNumberToObject(root, "i_set", st.i_set);
-    cJSON_AddNumberToObject(root, "v_out", st.v_out);
-    cJSON_AddNumberToObject(root, "i_out", st.i_out);
-    cJSON_AddNumberToObject(root, "power", st.power);
-    cJSON_AddNumberToObject(root, "v_in", st.v_in);
+    cJSON_AddNumberToObject(root, "v_set", rd(st.v_set, 2));
+    cJSON_AddNumberToObject(root, "i_set", rd(st.i_set, 3));
+    cJSON_AddNumberToObject(root, "v_out", rd(st.v_out, 2));
+    cJSON_AddNumberToObject(root, "i_out", rd(st.i_out, 3));
+    cJSON_AddNumberToObject(root, "power", rd(st.power, 2));
+    cJSON_AddNumberToObject(root, "v_in", rd(st.v_in, 2));
 
     /* mAh → Ah，mWh → Wh：HA 里用 Ah/Wh 更直观 */
-    cJSON_AddNumberToObject(root, "ah", (double)st.ah_mah / 1000.0);
-    cJSON_AddNumberToObject(root, "wh", (double)st.wh_mwh / 1000.0);
+    cJSON_AddNumberToObject(root, "ah", rd((double)st.ah_mah / 1000.0, 3));
+    cJSON_AddNumberToObject(root, "wh", rd((double)st.wh_mwh / 1000.0, 1));
     cJSON_AddNumberToObject(root, "out_s", (double)st.out_seconds);
 
-    cJSON_AddNumberToObject(root, "t_in", st.t_in);
-    cJSON_AddNumberToObject(root, "t_ex", st.t_ex);
+    add_temperature(root, "t_in", st.t_in);
+    add_temperature(root, "t_ex", st.t_ex);
 
     cJSON_AddBoolToObject(root, "output_on", st.output_on);
     cJSON_AddStringToObject(root, "cvcc", st.cc_mode ? "CC" : "CV");

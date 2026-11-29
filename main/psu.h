@@ -31,6 +31,7 @@ typedef struct {
     bool     cc_mode;      /* CVCC：true=恒流(CC)，false=恒压(CV) */
     uint16_t protect;      /* 0=正常，1..10 见 psu_protect_name() */
     bool     key_locked;   /* 按键锁 */
+    bool     fahrenheit;   /* F-C 寄存器：true 表示面板用 ℉（温度已换算成 ℃） */
     uint16_t model;        /* 型号寄存器原始值 */
     uint16_t fw_version;   /* 固件版本寄存器原始值 */
 } psu_status_t;
@@ -66,6 +67,8 @@ const char *psu_protect_name(uint16_t code);
 
 /* 量纲换算（供 web/mqtt 层复用） */
 float    psu_raw_to_volts(uint16_t raw);
+/* 温度是 1 位小数（÷10），且要按 F-C 寄存器决定是否从 ℉ 换成 ℃ */
+float    psu_raw_to_celsius(uint16_t raw, bool fahrenheit);
 float    psu_raw_to_amps(uint16_t raw);
 uint16_t psu_volts_to_raw(float volts);
 uint16_t psu_amps_to_raw(float amps);

@@ -16,6 +16,7 @@
 #include "app_config.h"
 #include "app_state.h"
 #include "mqtt_manager.h"
+#include "wifi_manager.h"
 #include "poller.h"
 #include "psu.h"
 
@@ -25,6 +26,20 @@ static int64_t s_last_log_ms = 0;
 
 static void poll_once(void)
 {
+    /*
+     * Wi-Fi 信号强度：不属于 Modbus，但 HA 里要有值，顺手每轮更新。
+     *
+     * 必须先判断 Wi-Fi 已连接：esp_wifi_sta_get_rssi() 在 esp_wifi_init()
+     * 之前调用会解引用未初始化的驱动内部指针，直接 Load access fault 重启。
+     * （轮询任务比 Wi-Fi 启动得早，第一轮就会踩到。）
+     */
+    if (app_state_wifi_connected()) {
+        int rssi = 0;
+        if (wifi_manager_get_rssi(&rssi) == ESP_OK) {
+            app_state_set_rssi(rssi);
+        }
+    }
+
     psu_status_t st;
     modbus_fault_t fault = MODBUS_FAULT_NONE;
 
