@@ -25,6 +25,14 @@ esp_err_t ttl_uart_exchange(const uint8_t *tx, size_t tx_len,
                             uint8_t *rx, size_t rx_capacity, size_t *rx_len,
                             uint32_t timeout_ms);
 
+/**
+ * @brief 运行时重新绑定 TX/RX 引脚。
+ *
+ * 用来在启动时自动纠正"TX/RX 接反"：先按配置接法试，读不通再把两个脚
+ * 对调重试。UART 驱动允许运行时改脚，不需要重装驱动。
+ */
+esp_err_t ttl_uart_set_pins(int tx_gpio, int rx_gpio);
+
 /** @brief 运行时改波特率（自动扫描用），会重配 UART 参数。 */
 esp_err_t ttl_uart_set_baud(uint32_t baud);
 

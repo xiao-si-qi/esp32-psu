@@ -76,4 +76,10 @@ uint16_t psu_amps_to_raw(float amps);
 /** @brief 探测到的波特率（诊断用）。 */
 uint32_t psu_baud(void);
 
+/** @brief 实际生效的 TX/RX（接反时自动纠正过，诊断用）。 */
+void psu_wiring(int *tx_gpio, int *rx_gpio);
+
+/** @brief 是否检测到 TX/RX 接反并自动纠正。 */
+bool psu_wiring_swapped(void);
+
 #endif /* PSU_H */

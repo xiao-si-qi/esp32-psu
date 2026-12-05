@@ -13,6 +13,10 @@
 static const char *TAG = "psu";
 
 /* 最近一次成功写入（且回读一致）的设定值，用于开启输出前的合理性判断 */
+static int   s_tx_gpio = PSU_PIN_TX;
+static int   s_rx_gpio = PSU_PIN_RX;
+static bool  s_wiring_swapped = false;
+
 static bool  s_have_setpoint = false;
 static float s_expected_v = 0.0f;
 static float s_expected_a = 0.0f;
@@ -77,6 +81,17 @@ uint32_t psu_baud(void)
     return ttl_uart_baud();
 }
 
+void psu_wiring(int *tx_gpio, int *rx_gpio)
+{
+    if (tx_gpio != NULL) *tx_gpio = s_tx_gpio;
+    if (rx_gpio != NULL) *rx_gpio = s_rx_gpio;
+}
+
+bool psu_wiring_swapped(void)
+{
+    return s_wiring_swapped;
+}
+
 esp_err_t psu_init(void)
 {
     ESP_RETURN_ON_ERROR(ttl_uart_init(), TAG, "TTL 串口初始化失败");
@@ -87,25 +102,62 @@ esp_err_t psu_init(void)
     }
 
     /*
-     * 文档没给默认波特率，只按 9600 举了帧间隔的例子。这里开机做一次扫描：
-     * 能读通就锁定，省得现场为了波特率反复改固件。
+     * 文档没给默认波特率，只按 9600 举了帧间隔的例子；接线也常出现 TX/RX 接反。
+     * 这两个问题在现象上完全一样——"所有波特率都无应答"——所以一起扫：
+     *
+     *   for 接法 in (按配置, 对调):
+     *       for 波特率 in (9600, 19200, 115200, ...):
+     *           读型号寄存器，读通就锁定
+     *
+     * 读通后把实际接法记下来，接反了就在日志和 state 里明确写出来，
+     * 省得现场对着一堆"无应答"猜。
      */
-    static const uint32_t candidates[] = {9600, 19200, 115200, 38400, 57600, 4800};
-    for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
-        if (ttl_uart_set_baud(candidates[i]) != ESP_OK) {
+    static const uint32_t k_bauds[] = {9600, 19200, 115200, 38400, 57600, 4800};
+    static const struct {
+        int tx, rx;
+        const char *label;
+    } k_wiring[] = {
+        {PSU_PIN_TX, PSU_PIN_RX, "按配置"},
+        {PSU_PIN_RX, PSU_PIN_TX, "对调"},
+    };
+
+    for (size_t w = 0; w < sizeof(k_wiring) / sizeof(k_wiring[0]); w++) {
+        if (ttl_uart_set_pins(k_wiring[w].tx, k_wiring[w].rx) != ESP_OK) {
+            ESP_LOGW(TAG, "切换引脚失败: TX=%d RX=%d", k_wiring[w].tx, k_wiring[w].rx);
             continue;
         }
-        uint16_t regs[2] = {0};
-        modbus_fault_t fault = MODBUS_FAULT_NONE;
-        if (modbus_read_holding_registers(PSU_SLAVE_ADDRESS, PSU_REG_MODEL, 2, regs, &fault) == ESP_OK) {
-            ESP_LOGI(TAG, "探测到波特率 %u（型号=0x%04X 版本=0x%04X）",
-                     (unsigned)candidates[i], regs[0], regs[1]);
-            goto found;
+        for (size_t i = 0; i < sizeof(k_bauds) / sizeof(k_bauds[0]); i++) {
+            if (ttl_uart_set_baud(k_bauds[i]) != ESP_OK) {
+                continue;
+            }
+            uint16_t regs[2] = {0};
+            modbus_fault_t fault = MODBUS_FAULT_NONE;
+            if (modbus_read_holding_registers(PSU_SLAVE_ADDRESS, PSU_REG_MODEL, 2,
+                                              regs, &fault) == ESP_OK) {
+                s_tx_gpio = k_wiring[w].tx;
+                s_rx_gpio = k_wiring[w].rx;
+                s_wiring_swapped = (w == 1);
+                if (s_wiring_swapped) {
+                    ESP_LOGW(TAG, "检测到 TX/RX 接反：配置是 TX=%d RX=%d，"
+                                  "实际可用的是 TX=%d RX=%d，已自动纠正",
+                             PSU_PIN_TX, PSU_PIN_RX, s_tx_gpio, s_rx_gpio);
+                }
+                ESP_LOGI(TAG, "探测到波特率 %u（接法%s，型号=0x%04X 版本=0x%04X）",
+                         (unsigned)k_bauds[i], k_wiring[w].label, regs[0], regs[1]);
+                goto found;
+            }
+            vTaskDelay(pdMS_TO_TICKS(30));
         }
-        vTaskDelay(pdMS_TO_TICKS(50));
     }
-    ESP_LOGW(TAG, "波特率扫描全部失败，回落到 %u —— 检查接线与从站地址", (unsigned)PSU_BAUD_RATE);
+
+    /* 两种接法都没通：恢复成配置接法，让后续轮询的日志与配置一致 */
+    (void)ttl_uart_set_pins(PSU_PIN_TX, PSU_PIN_RX);
     (void)ttl_uart_set_baud(PSU_BAUD_RATE);
+    s_tx_gpio = PSU_PIN_TX;
+    s_rx_gpio = PSU_PIN_RX;
+    s_wiring_swapped = false;
+    ESP_LOGW(TAG, "波特率/接法扫描全部失败，回落到 %u / TX=%d RX=%d —— 检查接线与从站地址",
+             (unsigned)PSU_BAUD_RATE, PSU_PIN_TX, PSU_PIN_RX);
     return ESP_ERR_NOT_FOUND;
 
 found:

@@ -143,6 +143,16 @@ static char *build_state_json(void)
     cJSON_AddStringToObject(root, "ip", st.ip_addr);
     cJSON_AddNumberToObject(root, "uptime", (double)(now_ms() / 1000));
     cJSON_AddNumberToObject(root, "baud", (double)psu_baud());
+    {
+        /* 实际生效的 TX/RX：接反时固件会自动对调，这里如实上报，
+         * 现场一眼就能看出"线接反了但固件已经兜住" */
+        int tx = 0, rx = 0;
+        psu_wiring(&tx, &rx);
+        char wiring[24];
+        snprintf(wiring, sizeof(wiring), "TX%d/RX%d", tx, rx);
+        cJSON_AddStringToObject(root, "wiring", wiring);
+        cJSON_AddBoolToObject(root, "wiring_swapped", psu_wiring_swapped());
+    }
     cJSON_AddStringToObject(root, "last_event", st.last_event);
     cJSON_AddNumberToObject(root, "ts", (double)(time_sync_is_valid() ? time(NULL) : 0));
 

@@ -67,6 +67,23 @@ esp_err_t ttl_uart_init(void)
     return ESP_OK;
 }
 
+esp_err_t ttl_uart_set_pins(int tx_gpio, int rx_gpio)
+{
+    ESP_RETURN_ON_FALSE(s_bus_lock != NULL, ESP_ERR_INVALID_STATE, TAG, "串口尚未初始化");
+    if (xSemaphoreTake(s_bus_lock, pdMS_TO_TICKS(1000)) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
+    }
+    esp_err_t err = uart_set_pin(PSU_UART_PORT, tx_gpio, rx_gpio,
+                                 UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
+    if (err == ESP_OK) {
+        /* 换了接收脚，新脚的悬空噪声要按同样的方式压住 */
+        gpio_set_pull_mode(rx_gpio, GPIO_PULLUP_ONLY);
+        uart_flush_input(PSU_UART_PORT);
+    }
+    xSemaphoreGive(s_bus_lock);
+    return err;
+}
+
 esp_err_t ttl_uart_set_baud(uint32_t baud)
 {
     ESP_RETURN_ON_FALSE(s_bus_lock != NULL, ESP_ERR_INVALID_STATE, TAG, "串口尚未初始化");
