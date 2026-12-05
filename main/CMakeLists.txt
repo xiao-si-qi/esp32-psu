@@ -11,6 +11,7 @@
                             "mqtt_settings.c"
                             "mqtt_manager.c"
                             "ota_remote.c"
+                            "fw_update.c"
                             "log_buffer.c"
                             "device_settings.c"
                             "auth_settings.c"

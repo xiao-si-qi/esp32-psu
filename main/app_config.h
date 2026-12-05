@@ -60,6 +60,11 @@
 #define APP_SY_TOPIC_DIAG            APP_SY_TOPIC_PREFIX "/diag"
 #define APP_SY_TOPIC_LOG             APP_SY_TOPIC_PREFIX "/log"
 #define APP_SY_TOPIC_ACK             APP_SY_TOPIC_PREFIX "/ack"
+#define APP_SY_TOPIC_UPDATE          APP_SY_TOPIC_PREFIX "/update"
+/* 外部注入"最新版本"的入口：HA 自动化 / Switchyard 插件都能往里写
+ *   {"latest":"0.2.1","url":"https://.../esp32-psu-0.2.1.bin"}
+ * 这样"查 GitHub"这一步可以由 HA 一台机器统一完成，设备不再访问 GitHub。 */
+#define APP_SY_TOPIC_UPDATE_IN       APP_SY_TOPIC_PREFIX "/update/in"
 
 #define APP_SY_HA_DISCOVERY_PREFIX   "homeassistant"
 #define APP_SY_HA_NODE               "switchyard_" APP_SY_DEVICE_ID
@@ -75,6 +80,25 @@
 
 #define APP_OTA_BASE_URL             APP_SECRET_OTA_BASE_URL
 #define APP_OTA_CHECK_INTERVAL_S     1800
+
+/* ======================= 固件更新检查（HA update 实体） =======================
+ * 版本发现走 GitHub 的 /releases/latest 重定向，只读 Location 头取 tag，
+ * 再按发布时的命名规则拼资源地址（release 里的文件名固定为
+ * esp32-psu-<版本>.bin，发版脚本在 README 里）。
+ */
+#define APP_FW_REPO                  "xiao-si-qi/esp32-psu"
+#define APP_FW_RELEASES_URL          "https://github.com/" APP_FW_REPO "/releases/latest"
+#define APP_FW_ASSET_URL_FMT         "https://github.com/" APP_FW_REPO "/releases/download/%s/esp32-psu-%s.bin"
+#define APP_FW_CHECK_INTERVAL_S      (6 * 3600)   /* 6 小时查一次，够用且不打扰 GitHub */
+
+/*
+ * 设备是否自己去查 GitHub。
+ *   1 = 自查（默认关掉）：设备独立，但每台都要 TLS 访问一次 GitHub，
+ *       国内网络下不一定通，而且多台设备会各自占内存。
+ *   0 = 只接收外部注入（推荐）：由 HA 用 RESTful sensor 查 GitHub，
+ *       再用自动化写 APP_SY_TOPIC_UPDATE_IN，设备只负责比对与安装。
+ */
+#define APP_FW_SELF_CHECK            0
 #define APP_DIAG_MIN_INTERVAL_MS     60000
 
 /* ====================== Modbus 寄存器映射 ======================

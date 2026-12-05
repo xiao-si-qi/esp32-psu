@@ -44,4 +44,12 @@ void mqtt_publish_event(const char *event);
 /** @brief 上报一条错误摘要（retained，1 条/分钟限流）。 */
 void mqtt_publish_diag(const char *text);
 
+/**
+ * @brief 发布固件版本信息（retained），供 HA 的 update 实体读取。
+ *
+ * 由 fw_update 模块构造 JSON 后调用；内容形如
+ *   {"installed":"0.1.6","latest":"0.1.7","url":"...","available":true}
+ */
+void mqtt_publish_fw_update(const char *json);
+
 #endif /* MQTT_MANAGER_H */

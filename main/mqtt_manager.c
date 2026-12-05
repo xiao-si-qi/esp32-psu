@@ -24,6 +24,7 @@
 #include "app_config.h"
 #include "app_state.h"
 #include "device_settings.h"
+#include "fw_update.h"
 #include "leds.h"
 #include "log_buffer.h"
 #include "mqtt_manager.h"
@@ -268,6 +269,14 @@ void mqtt_publish_diag(const char *text)
         publish_raw(APP_SY_TOPIC_DIAG, json, 1, true);
         cJSON_free(json);
     }
+}
+
+void mqtt_publish_fw_update(const char *json)
+{
+    if (json == NULL) {
+        return;
+    }
+    publish_raw(APP_SY_TOPIC_UPDATE, json, 1, true);
 }
 
 static void publish_ack(int64_t seq, bool ok, const char *err)
@@ -537,12 +546,73 @@ static void publish_one_entity(const ha_entity_t *e)
     cJSON_Delete(cfg);
 }
 
+/**
+ * @brief HA 的 update 实体（固件升级）。
+ *
+ * 它比通用实体表多几个键（latest_version_topic / payload_install / title），
+ * 塞进表里反而更难读，所以单独发。
+ */
+static void publish_update_entity(void)
+{
+    cJSON *cfg = cJSON_CreateObject();
+    if (cfg == NULL) {
+        return;
+    }
+    cJSON_AddStringToObject(cfg, "name", "固件");
+    cJSON_AddStringToObject(cfg, "unique_id", "switchyard_" APP_SY_DEVICE_ID "_update");
+    cJSON_AddStringToObject(cfg, "object_id", APP_SY_DEVICE_ID "_update");
+    cJSON_AddStringToObject(cfg, "device_class", "firmware");
+    cJSON_AddStringToObject(cfg, "entity_category", "diagnostic");
+    cJSON_AddStringToObject(cfg, "title", "固件");
+
+    /* 已安装版本取自 state 的 agent_fw */
+    cJSON_AddStringToObject(cfg, "state_topic", APP_SY_TOPIC_STATE);
+    cJSON_AddStringToObject(cfg, "value_template", "{{ value_json.agent_fw }}");
+
+    /* 最新版本与下载地址由 fw_update 发布 */
+    cJSON_AddStringToObject(cfg, "latest_version_topic", APP_SY_TOPIC_UPDATE);
+    cJSON_AddStringToObject(cfg, "latest_version_template", "{{ value_json.latest }}");
+
+    cJSON_AddStringToObject(cfg, "command_topic", APP_SY_TOPIC_HA_CMD_PREFIX "update/set");
+    cJSON_AddStringToObject(cfg, "payload_install", "INSTALL");
+    cJSON_AddStringToObject(cfg, "release_url",
+                            "https://github.com/" APP_FW_REPO "/releases");
+
+    cJSON *dev = cJSON_CreateObject();
+    if (dev != NULL) {
+        cJSON *ids = cJSON_AddArrayToObject(dev, "identifiers");
+        if (ids != NULL) {
+            cJSON_AddItemToArray(ids, cJSON_CreateString("switchyard_" APP_SY_DEVICE_ID));
+        }
+        cJSON_AddStringToObject(dev, "name", device_settings_name());
+        cJSON_AddStringToObject(dev, "manufacturer", APP_DEVICE_MANUFACTURER);
+        cJSON_AddStringToObject(dev, "model", APP_DEVICE_MODEL);
+        cJSON_AddStringToObject(dev, "sw_version", esp_app_get_description()->version);
+        cJSON_AddItemToObject(cfg, "device", dev);
+    }
+    cJSON *origin = cJSON_CreateObject();
+    if (origin != NULL) {
+        cJSON_AddStringToObject(origin, "name", "switchyard-psu");
+        cJSON_AddItemToObject(cfg, "origin", origin);
+    }
+
+    char *payload = cJSON_PrintUnformatted(cfg);
+    if (payload != NULL) {
+        char topic[128];
+        ha_topic(topic, sizeof(topic), "update", "fw");
+        publish_raw(topic, payload, 1, true);
+        cJSON_free(payload);
+    }
+    cJSON_Delete(cfg);
+}
+
 static void publish_ha_discovery(void)
 {
     for (size_t i = 0; i < ENTITY_COUNT; i++) {
         publish_one_entity(&k_entities[i]);
     }
-    ESP_LOGI(TAG, "已发布 %u 个 HA 实体声明", (unsigned)ENTITY_COUNT);
+    publish_update_entity();
+    ESP_LOGI(TAG, "已发布 %u 个 HA 实体声明（含固件更新）", (unsigned)ENTITY_COUNT + 1);
 }
 
 /* ============================ meta（台账声明） ============================ */
@@ -637,6 +707,21 @@ static void handle_ha_cmd(const char *object, const char *payload)
         err = psu_set_current(a, &fault);
         if (err == ESP_OK) {
             mqtt_publish_event("iset_applied");
+        }
+    } else if (strcmp(object, "update") == 0) {
+        /* HA 点了"安装" */
+        if (strcasecmp(payload, "INSTALL") == 0) {
+            if (!fw_update_available()) {
+                ESP_LOGW(TAG, "收到安装指令但没有可用的新版本");
+                mqtt_publish_diag("没有可用的新固件");
+                return;
+            }
+            ESP_LOGW(TAG, "开始升级到 %s", fw_update_latest());
+            mqtt_publish_event("ota_start");
+            err = ota_remote_start(fw_update_url(), fw_update_latest());
+        } else {
+            ESP_LOGW(TAG, "未知的 update 指令: %s", payload);
+            return;
         }
     } else if (strcmp(object, "reboot") == 0) {
         ESP_LOGW(TAG, "收到 HA 重启指令");
@@ -793,8 +878,10 @@ static void mqtt_event_handler(void *arg, esp_event_base_t event_base, int32_t e
         publish_meta();
         publish_ha_discovery();
         mqtt_publish_status();
+        fw_update_publish_state();
         esp_mqtt_client_subscribe(s_client, APP_SY_TOPIC_CMD, 0);
         esp_mqtt_client_subscribe(s_client, APP_SY_TOPIC_HA_CMD_WILD, 0);
+        esp_mqtt_client_subscribe(s_client, APP_SY_TOPIC_UPDATE_IN, 0);
         s_last.valid = false;   /* 触发下一轮变化检测时立刻发一条 */
         break;
 
@@ -809,7 +896,33 @@ static void mqtt_event_handler(void *arg, esp_event_base_t event_base, int32_t e
         const size_t cmd_len = strlen(APP_SY_TOPIC_CMD);
         const size_t pre_len = strlen(APP_SY_TOPIC_HA_CMD_PREFIX);
 
-        if ((size_t)topic_len == cmd_len && strncmp(topic, APP_SY_TOPIC_CMD, cmd_len) == 0) {
+        const size_t upd_len = strlen(APP_SY_TOPIC_UPDATE_IN);
+
+        if ((size_t)topic_len == upd_len &&
+            strncmp(topic, APP_SY_TOPIC_UPDATE_IN, upd_len) == 0) {
+            /* 外部注入最新版本：{"latest":"0.2.1","url":"..."} 或纯版本号 */
+            char payload[200];
+            size_t pn = (size_t)event->data_len;
+            if (pn >= sizeof(payload)) {
+                pn = sizeof(payload) - 1;
+            }
+            memcpy(payload, event->data, pn);
+            payload[pn] = '\0';
+
+            cJSON *in = cJSON_ParseWithLength(payload, pn);
+            if (in != NULL) {
+                const cJSON *j_latest = cJSON_GetObjectItemCaseSensitive(in, "latest");
+                const cJSON *j_url = cJSON_GetObjectItemCaseSensitive(in, "url");
+                if (cJSON_IsString(j_latest)) {
+                    fw_update_set_latest(j_latest->valuestring,
+                                         cJSON_IsString(j_url) ? j_url->valuestring : NULL);
+                }
+                cJSON_Delete(in);
+            } else {
+                /* 也接受纯版本号，方便 mosquitto_pub 直接测 */
+                fw_update_set_latest(payload, NULL);
+            }
+        } else if ((size_t)topic_len == cmd_len && strncmp(topic, APP_SY_TOPIC_CMD, cmd_len) == 0) {
             handle_cmd(event->data, event->data_len);
         } else if ((size_t)topic_len > pre_len &&
                    strncmp(topic, APP_SY_TOPIC_HA_CMD_PREFIX, pre_len) == 0) {

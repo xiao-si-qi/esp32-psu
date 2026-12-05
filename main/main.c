@@ -14,6 +14,7 @@
 #include "esp_ota_ops.h"
 
 #include "app_state.h"
+#include "fw_update.h"
 #include "leds.h"
 #include "mqtt_manager.h"
 #include "poller.h"
@@ -48,6 +49,8 @@ void app_main(void)
     /* 先起 Wi-Fi，再起轮询：轮询任务里要读 RSSI，而 Wi-Fi 驱动必须先初始化 */
     ESP_ERROR_CHECK(wifi_manager_start());
     ESP_ERROR_CHECK(poller_start());
+    /* 版本检查任务：先等网络与对时，之后周期性查 GitHub releases */
+    ESP_ERROR_CHECK(fw_update_start());
 
     ESP_LOGI(TAG, "初始化完成");
 }
