@@ -6,6 +6,17 @@
  *   - 只写"非活动"分区，写满校验通过后才 esp_ota_set_boot_partition()；
  *   - 中途断电只会留下一个无效的待升级分区，当前固件仍可正常启动；
  *   - 下载失败不改动启动分区，设备继续跑旧版本。
+ *
+ * 两个踩过的坑（都在这份实现里处理了）：
+ *
+ * 1) 手动 open/read 这条路径不会自动跟随 3xx
+ *    自动跟随只在 esp_http_client_perform() 里实现，而 OTA 必须自己把数据
+ *    写进 flash，用不了 perform()。GitHub 的 release 下载先 302 到
+ *    objects.githubusercontent.com，不自己处理就永远失败。
+ *
+ * 2) github.com 在国内不一定连得上
+ *    能连 api.github.com 不代表能连下载主机。所以对 github.com 的地址
+ *    再准备几个镜像前缀（与 switchyard-agent 用同一批），逐个尝试。
  */
 #include <stdio.h>
 #include <string.h>
@@ -26,10 +37,11 @@
 
 static const char *TAG = "ota";
 
-#define OTA_TASK_STACK   6144
-#define OTA_TASK_PRIO    4
-#define OTA_RECV_TIMEOUT_MS 15000
-#define OTA_MAX_REDIRECTS        4
+#define OTA_TASK_STACK       6144
+#define OTA_TASK_PRIO        4
+#define OTA_RECV_TIMEOUT_MS  15000
+#define OTA_MAX_REDIRECTS    4
+#define OTA_MAX_CANDIDATES   5
 
 static volatile bool s_busy = false;
 static char s_url[256];
@@ -54,72 +66,79 @@ static const char *url_filename(const char *url)
     return (slash != NULL && slash[1] != '\0') ? slash + 1 : NULL;
 }
 
-static void ota_task(void *arg)
+/** GitHub 下载的镜像前缀（代理会把原 URL 原样接在后面）。 */
+static const char *const k_mirrors[] = {
+    "https://ghproxy.net/",
+    "https://gh-proxy.com/",
+    "https://ghfast.top/",
+};
+#define MIRROR_COUNT (sizeof(k_mirrors) / sizeof(k_mirrors[0]))
+
+/**
+ * @brief 生成候选下载地址：原地址优先，GitHub 地址再补几个镜像。
+ * @return 候选个数
+ */
+static size_t build_candidates(const char *url, char out[OTA_MAX_CANDIDATES][320])
 {
-    (void)arg;
-    const esp_partition_t *target = esp_ota_get_next_update_partition(NULL);
-    if (target == NULL) {
-        report("ota_no_partition", -1);
-        s_busy = false;
-        vTaskDelete(NULL);
-        return;
+    size_t n = 0;
+    strlcpy(out[n++], url, 320);
+
+    if (strncmp(url, "https://github.com/", 19) == 0) {
+        for (size_t i = 0; i < MIRROR_COUNT && n < OTA_MAX_CANDIDATES; i++) {
+            snprintf(out[n++], 320, "%s%s", k_mirrors[i], url);
+        }
     }
+    return n;
+}
 
-    ESP_LOGI(TAG, "目标分区 %s @ 0x%lx, 固件 %s -> %s", target->label,
-             (unsigned long)target->address, esp_app_get_description()->version, s_version);
-
+/**
+ * @brief 尝试从一个地址下载并写入 target 分区。
+ *
+ * 成功返回 ESP_OK（镜像已完整写入并校验），失败返回错误码且不留下半成品
+ * （内部会 esp_ota_abort）。
+ */
+static esp_err_t download_and_flash(const char *url, const esp_partition_t *target)
+{
     esp_http_client_config_t config = {
-        .url = s_url,
+        .url = url,
         .timeout_ms = OTA_RECV_TIMEOUT_MS,
         .crt_bundle_attach = esp_crt_bundle_attach,
         .buffer_size = 4096,
         .keep_alive_enable = false,
+        /* 不用 perform() 就没人帮我们跟重定向，这里显式声明仍然有用：
+         * 某些 IDF 版本在 open 之后会参考该值 */
+        .max_redirection_count = OTA_MAX_REDIRECTS,
     };
     esp_http_client_handle_t client = esp_http_client_init(&config);
     if (client == NULL) {
-        report("ota_http_init_failed", -1);
-        s_busy = false;
-        vTaskDelete(NULL);
-        return;
+        return ESP_ERR_NO_MEM;
     }
 
-    /*
-     * 手动读流这条路径不会自动跟随重定向 —— 自动跟随只在
-     * esp_http_client_perform() 里实现，而 OTA 必须自己分块写 flash，
-     * 只能用 open/read。GitHub 的 release 下载会先 302 到 CDN，
-     * 所以这里必须自己把 3xx 处理掉。
-     */
-    esp_err_t err = ESP_FAIL;
+    /* --- 连接 + 自己跟随 3xx --- */
     int status = 0;
     int content_len = 0;
     for (int hop = 0; hop <= OTA_MAX_REDIRECTS; hop++) {
-        err = esp_http_client_open(client, 0);
-        if (err != ESP_OK) {
-            ESP_LOGE(TAG, "打开连接失败: %s", esp_err_to_name(err));
-            report("ota_connect_failed", -1);
+        const esp_err_t open_err = esp_http_client_open(client, 0);
+        if (open_err != ESP_OK) {
+            ESP_LOGW(TAG, "连接失败: %s (%s)", esp_err_to_name(open_err), url);
             esp_http_client_cleanup(client);
-            s_busy = false;
-            vTaskDelete(NULL);
-            return;
+            return open_err;
         }
         content_len = esp_http_client_fetch_headers(client);
         status = esp_http_client_get_status_code(client);
 
         if (status >= 300 && status < 400) {
             if (hop == OTA_MAX_REDIRECTS) {
-                ESP_LOGE(TAG, "重定向次数超过 %d 次，放弃", OTA_MAX_REDIRECTS);
+                ESP_LOGE(TAG, "重定向超过 %d 次", OTA_MAX_REDIRECTS);
                 break;
             }
-            /* set_redirection 会从上一个响应里取出 Location 作为新 URL */
             if (esp_http_client_set_redirection(client) != ESP_OK) {
-                ESP_LOGE(TAG, "HTTP %d 但拿不到 Location，无法跟随", status);
+                ESP_LOGE(TAG, "HTTP %d 但拿不到 Location", status);
                 break;
             }
             char redir[192] = {0};
             if (esp_http_client_get_url(client, redir, sizeof(redir)) == ESP_OK) {
                 ESP_LOGI(TAG, "跟随重定向 %d -> %s", hop + 1, redir);
-            } else {
-                ESP_LOGI(TAG, "跟随重定向 %d", hop + 1);
             }
             esp_http_client_close(client);
             continue;
@@ -128,37 +147,30 @@ static void ota_task(void *arg)
     }
 
     if (status != 200) {
-        ESP_LOGE(TAG, "HTTP %d（检查 URL / public_url 配置）", status);
-        report("ota_http_error", status);
+        ESP_LOGW(TAG, "HTTP %d: %s", status, url);
         esp_http_client_close(client);
         esp_http_client_cleanup(client);
-        s_busy = false;
-        vTaskDelete(NULL);
-        return;
+        return ESP_ERR_INVALID_RESPONSE;
     }
-    ESP_LOGI(TAG, "开始下载，大小 %d 字节", content_len);
+
+    ESP_LOGI(TAG, "开始下载 %d 字节（%s）", content_len, url);
 
     esp_ota_handle_t handle = 0;
-    err = esp_ota_begin(target, content_len > 0 ? (size_t)content_len : OTA_SIZE_UNKNOWN, &handle);
+    esp_err_t err = esp_ota_begin(target, content_len > 0 ? (size_t)content_len : OTA_SIZE_UNKNOWN,
+                                  &handle);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "esp_ota_begin 失败: %s", esp_err_to_name(err));
-        report("ota_begin_failed", -1);
         esp_http_client_close(client);
         esp_http_client_cleanup(client);
-        s_busy = false;
-        vTaskDelete(NULL);
-        return;
+        return err;
     }
 
     char *buffer = malloc(4096);
     if (buffer == NULL) {
-        report("ota_no_mem", -1);
         esp_ota_abort(handle);
         esp_http_client_close(client);
         esp_http_client_cleanup(client);
-        s_busy = false;
-        vTaskDelete(NULL);
-        return;
+        return ESP_ERR_NO_MEM;
     }
 
     int total = 0;
@@ -172,7 +184,7 @@ static void ota_task(void *arg)
             break;
         }
         if (read == 0) {
-            break;   /* 正常结束 */
+            break;
         }
         err = esp_ota_write(handle, buffer, (size_t)read);
         if (err != ESP_OK) {
@@ -188,8 +200,7 @@ static void ota_task(void *arg)
                 report("ota_progress", pct);
             }
         }
-        /* 让出 CPU，避免长时间占用看门狗 */
-        vTaskDelay(1);
+        vTaskDelay(1);   /* 让出 CPU，别喂不饱看门狗 */
     }
     free(buffer);
     esp_http_client_close(client);
@@ -197,16 +208,58 @@ static void ota_task(void *arg)
 
     if (!ok) {
         esp_ota_abort(handle);
-        report("ota_failed", -1);
-        s_busy = false;
-        vTaskDelete(NULL);
-        return;
+        return ESP_FAIL;
+    }
+    if (content_len > 0 && total != content_len) {
+        ESP_LOGE(TAG, "长度不符：收到 %d / 期望 %d", total, content_len);
+        esp_ota_abort(handle);
+        return ESP_ERR_INVALID_SIZE;
     }
 
     err = esp_ota_end(handle);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "esp_ota_end 失败（镜像无效？）: %s", esp_err_to_name(err));
         report("ota_invalid_image", -1);
+        return err;
+    }
+
+    ESP_LOGI(TAG, "写入完成 %d 字节", total);
+    return ESP_OK;
+}
+
+static void ota_task(void *arg)
+{
+    (void)arg;
+    const esp_partition_t *target = esp_ota_get_next_update_partition(NULL);
+    if (target == NULL) {
+        report("ota_no_partition", -1);
+        s_busy = false;
+        vTaskDelete(NULL);
+        return;
+    }
+
+    ESP_LOGI(TAG, "目标分区 %s @ 0x%lx, 固件 %s -> %s", target->label,
+             (unsigned long)target->address, esp_app_get_description()->version, s_version);
+
+    char candidates[OTA_MAX_CANDIDATES][320];
+    const size_t n = build_candidates(s_url, candidates);
+    ESP_LOGI(TAG, "候选地址 %u 个%s", (unsigned)n,
+             (n > 1) ? "（含 GitHub 镜像）" : "");
+
+    esp_err_t err = ESP_FAIL;
+    for (size_t i = 0; i < n; i++) {
+        if (i > 0) {
+            ESP_LOGW(TAG, "换第 %u 个地址重试", (unsigned)i + 1);
+        }
+        err = download_and_flash(candidates[i], target);
+        if (err == ESP_OK) {
+            break;
+        }
+    }
+
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "全部地址都失败，保持当前固件（%s）", esp_err_to_name(err));
+        report("ota_failed", -1);
         s_busy = false;
         vTaskDelete(NULL);
         return;
@@ -221,7 +274,7 @@ static void ota_task(void *arg)
         return;
     }
 
-    ESP_LOGI(TAG, "固件已写入 %d 字节，1 秒后重启到 %s", total, target->label);
+    ESP_LOGI(TAG, "已切换到 %s，1 秒后重启到 %s", target->label, s_version);
     report("ota_done", -1);
     vTaskDelay(pdMS_TO_TICKS(1000));
     esp_restart();
