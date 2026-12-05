@@ -82,4 +82,7 @@ void psu_wiring(int *tx_gpio, int *rx_gpio);
 /** @brief 是否检测到 TX/RX 接反并自动纠正。 */
 bool psu_wiring_swapped(void);
 
+/** @brief 通信持续故障时重新探测波特率与接法（轮询任务调用）。 */
+void psu_rescan(void);
+
 #endif /* PSU_H */

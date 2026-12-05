@@ -8,6 +8,8 @@
 
 #include "app_config.h"
 #include "psu.h"
+#include "nvs.h"
+
 #include "ttl_uart.h"
 
 static const char *TAG = "psu";
@@ -101,27 +103,81 @@ bool psu_wiring_swapped(void)
     return s_wiring_swapped;
 }
 
-esp_err_t psu_init(void)
+/* ======================= 链路参数（波特率 + 接法） =======================
+ *
+ * 踩过的坑：原来每次开机才扫一次，扫不到就用默认值一直跑。电源只要在那几百
+ * 毫秒里没应答（比如刚上电、或外壳装好时电源抖了一下），设备就会带着
+ * "9600 + 不翻转"的错配置跑到下次重启 —— 即使线接好了也不会自己恢复。
+ *
+ * 现在：
+ *   1. 探测成功立刻把 {波特率, TX, RX} 存进 NVS
+ *   2. 开机先用存下的参数试一次（几十毫秒），失败再全扫
+ *   3. 通信故障持续 60 秒就重新扫一次（带退避），接好线能自愈
+ */
+#define PSU_NVS_NS        "psu_link"
+#define PSU_NVS_KEY_BAUD  "baud"
+#define PSU_NVS_KEY_TX    "tx"
+#define PSU_NVS_KEY_RX    "rx"
+
+static const uint32_t k_scan_bauds[] = {9600, 19200, 115200, 38400, 57600, 4800};
+
+static void link_save(void)
 {
-    ESP_RETURN_ON_ERROR(ttl_uart_init(), TAG, "TTL 串口初始化失败");
-
-    if (!PSU_BAUD_AUTOSCAN) {
-        ESP_LOGI(TAG, "从站地址=%u, 波特率=%u", PSU_SLAVE_ADDRESS, (unsigned)PSU_BAUD_RATE);
-        return ESP_OK;
+    nvs_handle_t h;
+    if (nvs_open(PSU_NVS_NS, NVS_READWRITE, &h) != ESP_OK) {
+        return;
     }
+    nvs_set_u32(h, PSU_NVS_KEY_BAUD, ttl_uart_baud());
+    nvs_set_i32(h, PSU_NVS_KEY_TX, s_tx_gpio);
+    nvs_set_i32(h, PSU_NVS_KEY_RX, s_rx_gpio);
+    nvs_commit(h);
+    nvs_close(h);
+}
 
-    /*
-     * 文档没给默认波特率，只按 9600 举了帧间隔的例子；接线也常出现 TX/RX 接反。
-     * 这两个问题在现象上完全一样——"所有波特率都无应答"——所以一起扫：
-     *
-     *   for 接法 in (按配置, 对调):
-     *       for 波特率 in (9600, 19200, 115200, ...):
-     *           读型号寄存器，读通就锁定
-     *
-     * 读通后把实际接法记下来，接反了就在日志和 state 里明确写出来，
-     * 省得现场对着一堆"无应答"猜。
-     */
-    static const uint32_t k_bauds[] = {9600, 19200, 115200, 38400, 57600, 4800};
+static bool link_load(uint32_t *baud, int *tx, int *rx)
+{
+    nvs_handle_t h;
+    if (nvs_open(PSU_NVS_NS, NVS_READONLY, &h) != ESP_OK) {
+        return false;
+    }
+    uint32_t b = 0;
+    int32_t t = 0, r = 0;
+    const bool ok = (nvs_get_u32(h, PSU_NVS_KEY_BAUD, &b) == ESP_OK) &&
+                    (nvs_get_i32(h, PSU_NVS_KEY_TX, &t) == ESP_OK) &&
+                    (nvs_get_i32(h, PSU_NVS_KEY_RX, &r) == ESP_OK);
+    nvs_close(h);
+    if (!ok) {
+        return false;
+    }
+    *baud = b;
+    *tx = (int)t;
+    *rx = (int)r;
+    return true;
+}
+
+/** 读型号寄存器，读通就算链路正常。 */
+static bool probe_slave(void)
+{
+    uint16_t regs[2] = {0};
+    modbus_fault_t fault = MODBUS_FAULT_NONE;
+    return modbus_read_holding_registers(PSU_SLAVE_ADDRESS, PSU_REG_MODEL, 2, regs, &fault) == ESP_OK;
+}
+
+/** 按给定参数试一次。 */
+static bool try_link(uint32_t baud, int tx, int rx)
+{
+    if (ttl_uart_set_pins(tx, rx) != ESP_OK) {
+        return false;
+    }
+    if (ttl_uart_set_baud(baud) != ESP_OK) {
+        return false;
+    }
+    return probe_slave();
+}
+
+/** 全量扫描：两种接法 × 多个波特率。成功则记录并持久化。 */
+static bool scan_full(void)
+{
     static const struct {
         int tx, rx;
         const char *label;
@@ -131,35 +187,56 @@ esp_err_t psu_init(void)
     };
 
     for (size_t w = 0; w < sizeof(k_wiring) / sizeof(k_wiring[0]); w++) {
-        if (ttl_uart_set_pins(k_wiring[w].tx, k_wiring[w].rx) != ESP_OK) {
-            ESP_LOGW(TAG, "切换引脚失败: TX=%d RX=%d", k_wiring[w].tx, k_wiring[w].rx);
-            continue;
-        }
-        for (size_t i = 0; i < sizeof(k_bauds) / sizeof(k_bauds[0]); i++) {
-            if (ttl_uart_set_baud(k_bauds[i]) != ESP_OK) {
+        for (size_t i = 0; i < sizeof(k_scan_bauds) / sizeof(k_scan_bauds[0]); i++) {
+            if (!try_link(k_scan_bauds[i], k_wiring[w].tx, k_wiring[w].rx)) {
+                vTaskDelay(pdMS_TO_TICKS(20));
                 continue;
+            }
+            s_tx_gpio = k_wiring[w].tx;
+            s_rx_gpio = k_wiring[w].rx;
+            s_wiring_swapped = (w == 1);
+            if (s_wiring_swapped) {
+                ESP_LOGW(TAG, "检测到 TX/RX 接反：配置是 TX=%d RX=%d，实际可用的是 TX=%d RX=%d，已自动纠正",
+                         PSU_PIN_TX, PSU_PIN_RX, s_tx_gpio, s_rx_gpio);
             }
             uint16_t regs[2] = {0};
             modbus_fault_t fault = MODBUS_FAULT_NONE;
-            if (modbus_read_holding_registers(PSU_SLAVE_ADDRESS, PSU_REG_MODEL, 2,
-                                              regs, &fault) == ESP_OK) {
-                s_tx_gpio = k_wiring[w].tx;
-                s_rx_gpio = k_wiring[w].rx;
-                s_wiring_swapped = (w == 1);
-                if (s_wiring_swapped) {
-                    ESP_LOGW(TAG, "检测到 TX/RX 接反：配置是 TX=%d RX=%d，"
-                                  "实际可用的是 TX=%d RX=%d，已自动纠正",
-                             PSU_PIN_TX, PSU_PIN_RX, s_tx_gpio, s_rx_gpio);
-                }
-                ESP_LOGI(TAG, "探测到波特率 %u（接法%s，型号=0x%04X 版本=0x%04X）",
-                         (unsigned)k_bauds[i], k_wiring[w].label, regs[0], regs[1]);
-                goto found;
-            }
-            vTaskDelay(pdMS_TO_TICKS(30));
+            modbus_read_holding_registers(PSU_SLAVE_ADDRESS, PSU_REG_MODEL, 2, regs, &fault);
+            ESP_LOGI(TAG, "探测到波特率 %u（接法%s，型号=0x%04X 版本=0x%04X）",
+                     (unsigned)k_scan_bauds[i], k_wiring[w].label, regs[0], regs[1]);
+            link_save();
+            return true;
         }
     }
+    return false;
+}
 
-    /* 两种接法都没通：恢复成配置接法，让后续轮询的日志与配置一致 */
+esp_err_t psu_init(void)
+{
+    ESP_RETURN_ON_ERROR(ttl_uart_init(), TAG, "TTL 串口初始化失败");
+
+    if (!PSU_BAUD_AUTOSCAN) {
+        ESP_LOGI(TAG, "从站地址=%u, 波特率=%u", PSU_SLAVE_ADDRESS, (unsigned)PSU_BAUD_RATE);
+        return ESP_OK;
+    }
+
+    /* 1) 先用上次成功的参数，省掉每次开机几秒钟的扫描 */
+    uint32_t baud = 0;
+    int tx = 0, rx = 0;
+    if (link_load(&baud, &tx, &rx) && try_link(baud, tx, rx)) {
+        s_tx_gpio = tx;
+        s_rx_gpio = rx;
+        s_wiring_swapped = (tx != PSU_PIN_TX);
+        ESP_LOGI(TAG, "沿用上次的链路参数：%u bps，TX=%d RX=%d",
+                 (unsigned)baud, tx, rx);
+        return ESP_OK;
+    }
+
+    /* 2) 没存过或存的不对了，全量扫描 */
+    if (scan_full()) {
+        return ESP_OK;
+    }
+
     (void)ttl_uart_set_pins(PSU_PIN_TX, PSU_PIN_RX);
     (void)ttl_uart_set_baud(PSU_BAUD_RATE);
     s_tx_gpio = PSU_PIN_TX;
@@ -168,10 +245,22 @@ esp_err_t psu_init(void)
     ESP_LOGW(TAG, "波特率/接法扫描全部失败，回落到 %u / TX=%d RX=%d —— 检查接线与从站地址",
              (unsigned)PSU_BAUD_RATE, PSU_PIN_TX, PSU_PIN_RX);
     return ESP_ERR_NOT_FOUND;
+}
 
-found:
-    ESP_LOGI(TAG, "从站地址=%u 就绪", PSU_SLAVE_ADDRESS);
-    return ESP_OK;
+/** 通信故障时重新探测（轮询任务调用）。 */
+void psu_rescan(void)
+{
+    ESP_LOGW(TAG, "通信持续故障，重新探测波特率与接法");
+    if (scan_full()) {
+        return;
+    }
+    /* 仍然失败：退回配置值，别把总线留在某个奇怪的波特率上 */
+    (void)ttl_uart_set_pins(PSU_PIN_TX, PSU_PIN_RX);
+    (void)ttl_uart_set_baud(PSU_BAUD_RATE);
+    s_tx_gpio = PSU_PIN_TX;
+    s_rx_gpio = PSU_PIN_RX;
+    s_wiring_swapped = false;
+    ESP_LOGW(TAG, "重新探测仍失败");
 }
 
 esp_err_t psu_read_status(psu_status_t *out, modbus_fault_t *fault)
