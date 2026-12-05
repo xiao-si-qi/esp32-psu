@@ -189,11 +189,16 @@
 #define PSU_EPS_POWER                0.05f
 #define PSU_EPS_TEMP                 0.2f
 
-/* ========================= 引脚（ESP32-C3） =========================
- * 避开 strapping 引脚 GPIO2/8/9 与 USB 的 GPIO18/19。
+/* ========================= 引脚（ESP32-C3 Pro Mini） =========================
+ * 板载 LED 在 GPIO8，低电平点亮（HIGH=灭）。一块板只有这一颗灯，
+ * 所以用它同时表达 Wi-Fi 与 MQTT 的连接状态（图案见 leds.c）。
+ *
+ * GPIO8 是 strapping 脚（启动时高=正常 SPI 启动），板上的 LED 电路本来就把它
+ * 拉高，所以开机不受影响；固件在 app_main 之后才接管这个脚。
  */
-#define PIN_STATUS_LED               13
-#define PIN_MQTT_LED                 12
+#define PIN_STATUS_LED               8
+#define LED_ON_LEVEL                 0      /* 低电平点亮 */
+#define LED_OFF_LEVEL                1
 
 /* ============================ 任务参数 ============================ */
 #define TASK_STACK_LEDS              2560

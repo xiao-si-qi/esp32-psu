@@ -1,9 +1,9 @@
 /**
  * @file leds.h
- * @brief 指示灯的唯一所有者：状态灯（心跳/故障）+ MQTT 活动灯。
+ * @brief 板载 LED（GPIO8，低电平点亮）的状态指示。
  *
- * GPIO 只由本模块操作；MQTT 侧通过 leds_notify_mqtt_activity() 上报
- * “有收发”这一事件即可，不直接碰引脚。
+ * 板子只有一颗灯，所以用闪烁图案表达 Wi-Fi / MQTT 的连接状态，
+ * 图案定义见 leds.c 顶部注释。
  */
 #ifndef LEDS_H
 #define LEDS_H
@@ -13,7 +13,7 @@
 esp_err_t leds_init(void);
 esp_err_t leds_start(void);
 
-/** @brief 上报一次 MQTT 收发活动（点亮活动灯 LED_MQTT_ACTIVITY_MS）。 */
+/** @brief 保留接口：单灯方案下不再单独指示 MQTT 收发活动。 */
 void leds_notify_mqtt_activity(void);
 
 #endif /* LEDS_H */
