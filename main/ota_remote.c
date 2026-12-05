@@ -37,7 +37,7 @@
 
 static const char *TAG = "ota";
 
-#define OTA_TASK_STACK       6144
+#define OTA_TASK_STACK       8192
 #define OTA_TASK_PRIO        4
 #define OTA_RECV_TIMEOUT_MS  15000
 #define OTA_MAX_REDIRECTS    4
@@ -241,7 +241,10 @@ static void ota_task(void *arg)
     ESP_LOGI(TAG, "目标分区 %s @ 0x%lx, 固件 %s -> %s", target->label,
              (unsigned long)target->address, esp_app_get_description()->version, s_version);
 
-    char candidates[OTA_MAX_CANDIDATES][320];
+    /* 候选地址放静态区：5×320 字节压在这个任务的栈上会爆（配 4096 的 HTTP
+     * 缓冲与 TLS 调用链之后），表现为上传途中静默重启。同一时刻只有一个
+     * OTA 任务，用 static 是安全的。 */
+    static char candidates[OTA_MAX_CANDIDATES][320];
     const size_t n = build_candidates(s_url, candidates);
     ESP_LOGI(TAG, "候选地址 %u 个%s", (unsigned)n,
              (n > 1) ? "（含 GitHub 镜像）" : "");
