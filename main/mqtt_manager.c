@@ -24,6 +24,7 @@
 #include "app_config.h"
 #include "app_state.h"
 #include "device_settings.h"
+#include "wifi_manager.h"
 #include "fw_update.h"
 #include "leds.h"
 #include "log_buffer.h"
@@ -142,6 +143,17 @@ static char *build_state_json(void)
     cJSON_AddBoolToObject(root, "comm_fault", st.comm_fail);
 
     cJSON_AddNumberToObject(root, "rssi", st.rssi_dbm);
+    {
+        wifi_link_t link;
+        if (wifi_manager_get_link(&link) == ESP_OK) {
+            char bssid[18];
+            snprintf(bssid, sizeof(bssid), "%02X:%02X:%02X:%02X:%02X:%02X",
+                     link.bssid[0], link.bssid[1], link.bssid[2],
+                     link.bssid[3], link.bssid[4], link.bssid[5]);
+            cJSON_AddStringToObject(root, "ap_bssid", bssid);
+            cJSON_AddNumberToObject(root, "ap_channel", link.channel);
+        }
+    }
     cJSON_AddStringToObject(root, "ip", st.ip_addr);
     cJSON_AddNumberToObject(root, "uptime", (double)(now_ms() / 1000));
     cJSON_AddNumberToObject(root, "baud", (double)psu_baud());

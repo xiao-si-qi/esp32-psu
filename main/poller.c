@@ -38,6 +38,29 @@ static void poll_once(void)
         if (wifi_manager_get_rssi(&rssi) == ESP_OK) {
             app_state_set_rssi(rssi);
         }
+
+        /*
+         * 漫游检测：信号差的时候先要排除"换了个 AP"，否则会误判成天线问题。
+         * BSSID 变了就打一条日志 + 发事件，HA 里能追溯到具体时刻。
+         */
+        wifi_link_t link;
+        if (wifi_manager_get_link(&link) == ESP_OK) {
+            static uint8_t s_last_bssid[6];
+            static bool s_have_last = false;
+            if (s_have_last && memcmp(s_last_bssid, link.bssid, 6) != 0) {
+                ESP_LOGW(TAG, "Wi-Fi 漫游: BSSID %02X:%02X:%02X:%02X:%02X:%02X -> "
+                              "%02X:%02X:%02X:%02X:%02X:%02X (信道 %d, %d dBm)",
+                         s_last_bssid[0], s_last_bssid[1], s_last_bssid[2],
+                         s_last_bssid[3], s_last_bssid[4], s_last_bssid[5],
+                         link.bssid[0], link.bssid[1], link.bssid[2],
+                         link.bssid[3], link.bssid[4], link.bssid[5],
+                         link.channel, link.rssi_dbm);
+                app_state_set_last_event("ap_roam");
+                mqtt_publish_event("ap_roam");
+            }
+            memcpy(s_last_bssid, link.bssid, 6);
+            s_have_last = true;
+        }
     }
 
     psu_status_t st;

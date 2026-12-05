@@ -187,6 +187,19 @@ esp_err_t wifi_manager_start(void)
     return ESP_OK;
 }
 
+esp_err_t wifi_manager_get_link(wifi_link_t *out)
+{
+    ESP_RETURN_ON_FALSE(out != NULL, ESP_ERR_INVALID_ARG, TAG, "输出指针为空");
+
+    wifi_ap_record_t ap;
+    ESP_RETURN_ON_ERROR(esp_wifi_sta_get_ap_info(&ap), TAG, "读取 AP 信息失败");
+
+    memcpy(out->bssid, ap.bssid, sizeof(out->bssid));
+    out->channel = ap.primary;
+    out->rssi_dbm = ap.rssi;
+    return ESP_OK;
+}
+
 esp_err_t wifi_manager_get_rssi(int *rssi_dbm)
 {
     ESP_RETURN_ON_FALSE(rssi_dbm != NULL, ESP_ERR_INVALID_ARG, TAG, "输出指针为空");
