@@ -15,4 +15,6 @@
                             "log_buffer.c"
                             "device_settings.c"
                             "auth_settings.c"
-                       INCLUDE_DIRS ".")
+                            "web_server.c"
+                       INCLUDE_DIRS "."
+                       EMBED_TXTFILES "index.html")

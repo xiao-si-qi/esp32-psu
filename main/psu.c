@@ -51,6 +51,15 @@ uint16_t psu_amps_to_raw(float amps)
     return (uint16_t)lroundf(raw);
 }
 
+/*
+ * 写寄存器后立刻读回，实测会偶发"从站无应答"：电源收到写命令后需要一点时间
+ * 应用新值，此时紧跟着来的读请求它不应答。表现就是设一次成功、下一次超时。
+ * 所以写后留 PSU_WRITE_SETTLE_MS，并且回读失败重试几次。
+ */
+#define PSU_WRITE_SETTLE_MS   40
+#define PSU_READBACK_TRIES     3
+#define PSU_RETRY_GAP_MS      25
+
 static float clampf(float v, float lo, float hi)
 {
     if (v < lo) return lo;
@@ -204,6 +213,30 @@ esp_err_t psu_read_status(psu_status_t *out, modbus_fault_t *fault)
     return ESP_OK;
 }
 
+/**
+ * @brief 写后回读，带 settle 与重试。
+ *
+ * 电源应用新设定需要时间，紧跟的读请求可能不应答；重试能吸收掉这种偶发。
+ */
+static esp_err_t readback_with_retry(uint16_t reg, uint16_t *value, modbus_fault_t *fault)
+{
+    modbus_fault_t last_fault = MODBUS_FAULT_NONE;
+    for (int attempt = 0; attempt < PSU_READBACK_TRIES; attempt++) {
+        vTaskDelay(pdMS_TO_TICKS(PSU_WRITE_SETTLE_MS));
+        modbus_fault_t f = MODBUS_FAULT_NONE;
+        if (modbus_read_holding_registers(PSU_SLAVE_ADDRESS, reg, 1, value, &f) == ESP_OK) {
+            return ESP_OK;
+        }
+        last_fault = f;
+        ESP_LOGW(TAG, "回读 0x%04X 第 %d 次失败: %s", reg, attempt + 1, modbus_fault_name(f));
+        vTaskDelay(pdMS_TO_TICKS(PSU_RETRY_GAP_MS));
+    }
+    if (fault != NULL) {
+        *fault = last_fault;
+    }
+    return ESP_FAIL;
+}
+
 esp_err_t psu_set_voltage(float volts, modbus_fault_t *fault)
 {
     const float v = clampf(volts, PSU_MIN_VOLTAGE, PSU_MAX_VOLTAGE);
@@ -215,12 +248,17 @@ esp_err_t psu_set_voltage(float volts, modbus_fault_t *fault)
 
     esp_err_t err = modbus_write_single_register(PSU_SLAVE_ADDRESS, PSU_REG_VSET, raw, fault);
     if (err != ESP_OK) {
-        return err;
+        ESP_LOGW(TAG, "写电压失败（%s），重试一次", modbus_fault_name(fault ? *fault : MODBUS_FAULT_NONE));
+        vTaskDelay(pdMS_TO_TICKS(PSU_RETRY_GAP_MS));
+        err = modbus_write_single_register(PSU_SLAVE_ADDRESS, PSU_REG_VSET, raw, fault);
+        if (err != ESP_OK) {
+            return err;
+        }
     }
 
     /* 回读校验：写进去和读回来必须一致，否则上层不能认为"设定成功" */
     uint16_t back = 0;
-    err = modbus_read_holding_registers(PSU_SLAVE_ADDRESS, PSU_REG_VSET, 1, &back, fault);
+    err = readback_with_retry(PSU_REG_VSET, &back, fault);
     if (err != ESP_OK) {
         return err;
     }
@@ -247,11 +285,16 @@ esp_err_t psu_set_current(float amps, modbus_fault_t *fault)
 
     esp_err_t err = modbus_write_single_register(PSU_SLAVE_ADDRESS, PSU_REG_ISET, raw, fault);
     if (err != ESP_OK) {
-        return err;
+        ESP_LOGW(TAG, "写电流失败（%s），重试一次", modbus_fault_name(fault ? *fault : MODBUS_FAULT_NONE));
+        vTaskDelay(pdMS_TO_TICKS(PSU_RETRY_GAP_MS));
+        err = modbus_write_single_register(PSU_SLAVE_ADDRESS, PSU_REG_ISET, raw, fault);
+        if (err != ESP_OK) {
+            return err;
+        }
     }
 
     uint16_t back = 0;
-    err = modbus_read_holding_registers(PSU_SLAVE_ADDRESS, PSU_REG_ISET, 1, &back, fault);
+    err = readback_with_retry(PSU_REG_ISET, &back, fault);
     if (err != ESP_OK) {
         return err;
     }
@@ -301,7 +344,35 @@ esp_err_t psu_set_output(bool on, modbus_fault_t *fault)
         ESP_LOGI(TAG, "关闭输出");
     }
 
-    return modbus_write_single_register(PSU_SLAVE_ADDRESS, PSU_REG_ONOFF, on ? 1 : 0, fault);
+    const uint16_t want = on ? 1 : 0;
+    esp_err_t err = modbus_write_single_register(PSU_SLAVE_ADDRESS, PSU_REG_ONOFF, want, fault);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "写输出开关失败（%s），重试一次", modbus_fault_name(fault ? *fault : MODBUS_FAULT_NONE));
+        vTaskDelay(pdMS_TO_TICKS(PSU_RETRY_GAP_MS));
+        err = modbus_write_single_register(PSU_SLAVE_ADDRESS, PSU_REG_ONOFF, want, fault);
+        if (err != ESP_OK) {
+            return err;
+        }
+    }
+
+    /*
+     * 单独回读 ONOFF 确认。
+     *
+     * 不依赖下一轮整体轮询：整体读 20 个寄存器时电源可能正忙而超时，那样
+     * app_state 里还是旧值，上报出去 HA 的开关就会"先跳到新状态、又被旧值拉回"。
+     * 这里只读 1 个寄存器，快且稳。
+     */
+    uint16_t back = 0;
+    err = readback_with_retry(PSU_REG_ONOFF, &back, fault);
+    if (err != ESP_OK) {
+        return err;
+    }
+    if (back != want) {
+        ESP_LOGE(TAG, "输出开关回读不一致: 写入 %u, 读回 %u", want, back);
+        if (fault != NULL) *fault = MODBUS_FAULT_BAD_FRAME;
+        return ESP_ERR_INVALID_STATE;
+    }
+    return ESP_OK;
 }
 
 esp_err_t psu_read_register(uint16_t reg, uint16_t *value, modbus_fault_t *fault)

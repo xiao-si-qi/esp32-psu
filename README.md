@@ -193,6 +193,58 @@ automation:
 点"安装"后设备走既有的 `ota_remote`：下载 → 写非活动分区 → 校验 →
 切启动分区 → 重启。双分区，失败可回滚。
 
+## 内网网页控制
+
+浏览器打开 `http://<设备IP>/`，弹窗输入用户名密码即可（HTTP Basic）。
+
+| 项 | 说明 |
+|---|---|
+| 默认凭据 | `admin` / `admin` —— **首次使用请改掉** |
+| 改密码 | 页面底部"修改密码"，存在 NVS |
+| 显示 | 输出电压/电流/功率/输入电压/内外部温度/累计 Ah·Wh/输出时长/CV-CC/保护状态 |
+| 控制 | 设定电压、设定电流、输出开关 |
+| 诊断 | 堆内存、最近日志 |
+
+接口（同样需要 Basic 认证）：
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/status` | 全部状态 + 量程 |
+| POST | `/api/control` | `{"vset":9.5}` / `{"iset":1.5}` / `{"output":true}`，可组合 |
+| GET | `/api/diag` | 堆内存与日志 |
+| POST | `/api/password` | `{"username":"x","password":"y"}` |
+
+命令行也能直接用：
+
+```bash
+curl -u admin:admin http://192.168.1.88/api/status
+curl -u admin:admin -H 'Content-Type: application/json' \
+     -d '{"vset":9.5,"output":true}' http://192.168.1.88/api/control
+```
+
+网页和 MQTT 走的是**同一套** `psu_*` 接口：写入前 clamp、写入后回读校验，
+所以页面上的值一定来自寄存器，不是本地缓存的期望值。
+
+> 安全边界：HTTP 明文 + Basic（base64），同一局域网内可被嗅探。定位是
+> "防止误操作"。要抗嗅探需要 HTTPS + 证书，工作量大得多。
+
+## 手动更新（与 HA 的 update 实体并存）
+
+除了 HA 里点"安装"，还有三条手动路径：
+
+| 方式 | 用法 |
+|---|---|
+| HA update 实体 | 点"安装"，发 `INSTALL` 到 `<prefix>/ha/update/set` |
+| MQTT 命令 | `{"cmd":"fw_check"}` 立即查一次版本；`{"cmd":"fw_install"}` 安装已知最新版 |
+| 指定固件地址 | `{"cmd":"ota","url":"https://.../esp32-psu-x.y.z.bin","version":"x.y.z"}` |
+
+```bash
+mosquitto_pub -h ha.xiaosiqi.cn -u USER -P PASS \
+  -t 'switchyard/psu_001/cmd' -m '{"cmd":"fw_check"}'
+```
+
+版本信息统一发布在 `switchyard/psu_001/update`（retained），HA 的 update 实体读它。
+
 ## 寄存器表（协议 V2.1）
 
 | 地址 | 名称 | R/W | 换算 | 单位 |
@@ -247,7 +299,8 @@ automation:
 ## 已知待办
 
 - [x] 现场联调：波特率 115200、从站地址 1，写入/开关/限幅全部实测通过
-- [ ] 网页配置界面（WiFi / MQTT / 设定值），现用 `secrets.h` 编译烧录
+- [x] 内网网页控制（HTTP Basic，设定值/输出/诊断）
+- [ ] 网页里配置 WiFi / MQTT（现在仍需编译期 `secrets.h`）
 - [x] TX/RX 接反自动纠正（启动时两种接法各扫一遍）
 - [x] HA 的固件更新实体（update），支持 HA 侧查 GitHub
 - [ ] 保护阈值（OVP/OCP/OTP）暴露为 HA number 实体

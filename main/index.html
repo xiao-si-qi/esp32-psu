@@ -1,0 +1,278 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<title>可调电源</title>
+<style>
+  :root{
+    --bg:#0e1013; --card:#171a1f; --card2:#1d2128; --line:#2a3038;
+    --fg:#e8ecf1; --dim:#8b95a3; --accent:#3ea6ff; --ok:#35c46b;
+    --warn:#ffb02e; --err:#ff5c5c;
+  }
+  *{box-sizing:border-box}
+  body{
+    margin:0; padding:14px; background:var(--bg); color:var(--fg);
+    font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans SC",sans-serif;
+    max-width:520px; margin-inline:auto; -webkit-text-size-adjust:100%;
+  }
+  h1{font-size:17px;margin:0;font-weight:600}
+  .top{display:flex;align-items:center;gap:10px;margin-bottom:14px}
+  .pill{margin-left:auto;font-size:12px;padding:4px 10px;border-radius:999px;
+        background:var(--card2);color:var(--dim);white-space:nowrap}
+  .pill.ok{color:var(--ok);background:rgba(53,196,107,.13)}
+  .pill.err{color:var(--err);background:rgba(255,92,92,.13)}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:14px;
+        padding:14px;margin-bottom:12px}
+  .label{font-size:12px;color:var(--dim);letter-spacing:.02em}
+  .readout{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  .big{font-size:34px;font-weight:650;font-variant-numeric:tabular-nums;letter-spacing:-.02em}
+  .unit{font-size:14px;color:var(--dim);margin-left:4px;font-weight:400}
+  .metrics{display:grid;grid-template-columns:repeat(3,1fr);gap:10px 8px}
+  .metric .v{font-size:17px;font-variant-numeric:tabular-nums}
+  .row{display:flex;align-items:center;gap:10px;margin:10px 0}
+  .row label{width:64px;color:var(--dim);font-size:13px;flex:none}
+  input{
+    flex:1;min-width:0;background:var(--card2);border:1px solid var(--line);color:var(--fg);
+    border-radius:10px;padding:11px 12px;font-size:16px;font-variant-numeric:tabular-nums;
+  }
+  input:focus{outline:none;border-color:var(--accent)}
+  button{border:0;border-radius:10px;padding:11px 16px;font-size:15px;font-weight:600;
+         background:var(--card2);color:var(--fg);cursor:pointer}
+  button:active{transform:scale(.99)}
+  button.primary{background:var(--accent);color:#04121f}
+  button.ghost{background:transparent;border:1px solid var(--line);color:var(--dim);font-weight:500}
+  button:disabled{opacity:.45;cursor:default}
+  .power{width:100%;display:flex;align-items:center;justify-content:space-between;
+         background:var(--card2);border:1px solid var(--line);padding:14px 16px}
+  .power.on{background:rgba(53,196,107,.12);border-color:rgba(53,196,107,.45)}
+  .dot{width:10px;height:10px;border-radius:50%;background:var(--dim);flex:none}
+  .power.on .dot{background:var(--ok);box-shadow:0 0 10px var(--ok)}
+  .err{color:var(--err);font-size:13px;margin-top:8px;min-height:18px}
+  .hint{color:var(--dim);font-size:12px;margin-top:8px}
+  pre{background:var(--card2);border:1px solid var(--line);border-radius:10px;padding:10px;
+      font-size:11.5px;line-height:1.45;white-space:pre-wrap;word-break:break-all;
+      max-height:260px;overflow:auto;margin:8px 0 0;color:#c7d0da}
+  .hide{display:none !important}
+  .foot{color:var(--dim);font-size:12px;text-align:center;margin:16px 0 6px;line-height:1.7}
+</style>
+</head>
+<body>
+
+<div class="top">
+  <h1 id="devname">可调电源</h1>
+  <span class="pill" id="pill">连接中…</span>
+</div>
+
+<div class="card">
+  <button class="power" id="btn-power" onclick="toggleOutput()">
+    <span style="display:flex;align-items:center;gap:10px">
+      <span class="dot"></span><span id="power-text" style="font-weight:600">输出关闭</span>
+    </span>
+    <span class="label" id="power-hint">点击开启</span>
+  </button>
+</div>
+
+<div class="card">
+  <div class="readout">
+    <div>
+      <div class="label">输出电压</div>
+      <div><span class="big" id="v-out">--</span><span class="unit">V</span></div>
+    </div>
+    <div>
+      <div class="label">输出电流</div>
+      <div><span class="big" id="i-out">--</span><span class="unit">A</span></div>
+    </div>
+  </div>
+</div>
+
+<div class="card">
+  <div class="label" style="margin-bottom:10px">设定</div>
+  <div class="row"><label>电压</label>
+    <input id="in-vset" type="number" inputmode="decimal" step="0.01"><span class="label">V</span></div>
+  <div class="row"><label>电流</label>
+    <input id="in-iset" type="number" inputmode="decimal" step="0.001"><span class="label">A</span></div>
+  <div class="row"><button class="primary" style="flex:1" onclick="applySetpoints()">应用设定</button></div>
+  <div class="hint" id="range-hint"></div>
+  <div class="err" id="ctl-err"></div>
+</div>
+
+<div class="card">
+  <div class="metrics">
+    <div class="metric"><div class="label">功率</div><div class="v"><span id="m-power">--</span> <span class="label">W</span></div></div>
+    <div class="metric"><div class="label">输入</div><div class="v"><span id="m-vin">--</span> <span class="label">V</span></div></div>
+    <div class="metric"><div class="label">模式</div><div class="v" id="m-cvcc">--</div></div>
+    <div class="metric"><div class="label">内部温度</div><div class="v"><span id="m-tin">--</span> <span class="label">°C</span></div></div>
+    <div class="metric"><div class="label">外部温度</div><div class="v"><span id="m-tex">--</span> <span class="label">°C</span></div></div>
+    <div class="metric"><div class="label">保护</div><div class="v" id="m-protect">--</div></div>
+    <div class="metric"><div class="label">累计电量</div><div class="v"><span id="m-ah">--</span> <span class="label">Ah</span></div></div>
+    <div class="metric"><div class="label">累计电能</div><div class="v"><span id="m-wh">--</span> <span class="label">Wh</span></div></div>
+    <div class="metric"><div class="label">输出时长</div><div class="v" id="m-outs">--</div></div>
+  </div>
+</div>
+
+<div class="card">
+  <div style="display:flex;gap:8px;flex-wrap:wrap">
+    <button class="ghost" onclick="toggleDiag()">诊断信息</button>
+    <button class="ghost" onclick="togglePass()">修改密码</button>
+  </div>
+  <div id="diag-box" class="hide"><pre id="diag-pre">读取中…</pre></div>
+  <div id="pass-box" class="hide">
+    <div class="hint" style="margin-top:10px">改完浏览器会重新要一次账号密码。</div>
+    <div class="row"><label>用户名</label><input id="pass-user" type="text" autocomplete="username"></div>
+    <div class="row"><label>新密码</label><input id="pass-new" type="password" autocomplete="new-password"></div>
+    <div class="row"><button class="primary" style="flex:1" onclick="doChangePass()">保存</button></div>
+    <div class="err" id="pass-err"></div>
+  </div>
+</div>
+
+<div class="foot" id="foot">—</div>
+
+<script>
+'use strict';
+let ST = null, busy = false, timer = null, editing = false;
+const $ = id => document.getElementById(id);
+
+async function api(path, opts) {
+  const r = await fetch(path, Object.assign({credentials:'same-origin'}, opts||{}));
+  let data = null;
+  try { data = await r.json(); } catch(e) {}
+  return {ok: r.ok, status: r.status, data};
+}
+
+function refresh() {
+  api('/api/status').then(({ok, status, data}) => {
+    if (status === 401) {
+      $('pill').textContent = '需要登录';
+      $('pill').className = 'pill err';
+      document.title = '可调电源（未登录）';
+      return;
+    }
+    if (!ok || !data) return;
+    ST = data; render();
+  }).catch(() => {});
+}
+
+function fmt(v, d) { return (v === null || v === undefined) ? '--' : Number(v).toFixed(d); }
+
+function render() {
+  const s = ST;
+  $('devname').textContent = s.name || '可调电源';
+
+  const pill = $('pill');
+  if (s.comm_fault)      { pill.textContent = '通信故障'; pill.className = 'pill err'; }
+  else if (!s.wifi)      { pill.textContent = 'WiFi 未连接'; pill.className = 'pill err'; }
+  else if (!s.mqtt)      { pill.textContent = 'MQTT 未连接'; pill.className = 'pill'; }
+  else                   { pill.textContent = '局域网 · 正常'; pill.className = 'pill ok'; }
+
+  $('v-out').textContent = fmt(s.v_out, 2);
+  $('i-out').textContent = fmt(s.i_out, 3);
+  $('m-power').textContent = fmt(s.power, 2);
+  $('m-vin').textContent   = fmt(s.v_in, 2);
+  $('m-cvcc').textContent  = s.cvcc || '--';
+  $('m-tin').textContent   = fmt(s.t_in, 1);
+  $('m-tex').textContent   = fmt(s.t_ex, 1);
+  $('m-protect').textContent = s.protect_text || '--';
+  $('m-protect').style.color = (s.protect === 0) ? 'var(--fg)' : 'var(--err)';
+  $('m-ah').textContent = Number(s.ah).toFixed(3);
+  $('m-wh').textContent = Number(s.wh).toFixed(1);
+
+  const sec = s.out_s | 0;
+  const hh = Math.floor(sec/3600), mm = Math.floor(sec%3600/60), ss = sec%60;
+  $('m-outs').textContent = (hh ? hh+':' : '') + String(mm).padStart(hh?2:1,'0') + ':' + String(ss).padStart(2,'0');
+
+  $('btn-power').classList.toggle('on', !!s.output_on);
+  $('power-text').textContent = s.output_on ? '输出开启' : '输出关闭';
+  $('power-hint').textContent = s.output_on ? '点击关闭' : '点击开启';
+
+  if (!editing) {
+    $('in-vset').value = fmt(s.v_set, 2);
+    $('in-iset').value = fmt(s.i_set, 3);
+  }
+  $('in-vset').min = s.v_min; $('in-vset').max = s.v_max; $('in-vset').step = s.v_step;
+  $('in-iset').min = s.i_min; $('in-iset').max = s.i_max; $('in-iset').step = s.i_step;
+  $('range-hint').textContent =
+    `范围 ${s.v_min}~${s.v_max} V / ${s.i_min}~${s.i_max} A`;
+
+  $('foot').innerHTML =
+    `固件 v${s.fw} · ${s.ip} · 信号 ${s.rssi} dBm<br>` +
+    `串口 ${s.baud} bps · ${s.wiring}${s.wiring_swapped ? '（已自动纠正接反）' : ''}<br>` +
+    `运行 ${Math.floor(s.uptime/60)} 分钟`;
+}
+
+function toggleOutput() {
+  if (!ST || busy) return;
+  postControl({output: !ST.output_on});
+}
+
+function applySetpoints() {
+  if (busy) return;
+  const v = parseFloat($('in-vset').value);
+  const i = parseFloat($('in-iset').value);
+  const body = {};
+  if (!isNaN(v)) body.vset = v;
+  if (!isNaN(i)) body.iset = i;
+  if (!Object.keys(body).length) return;
+  postControl(body).then(() => { editing = false; });
+}
+
+function postControl(body) {
+  if (busy) return Promise.resolve();
+  busy = true;
+  $('ctl-err').textContent = '';
+  $('btn-power').disabled = true;
+  return api('/api/control', {method:'POST', headers:{'Content-Type':'application/json'},
+                              body: JSON.stringify(body)}).then(r => {
+    if (!r.ok) $('ctl-err').textContent = (r.data && r.data.error) || '操作失败';
+    else { editing = false; refresh(); }
+  }).catch(() => { $('ctl-err').textContent = '网络错误'; })
+    .finally(() => { busy = false; $('btn-power').disabled = false; });
+}
+
+function toggleDiag() {
+  const box = $('diag-box');
+  const on = box.classList.contains('hide');
+  box.classList.toggle('hide', !on);
+  if (on) {
+    $('diag-pre').textContent = '读取中…';
+    api('/api/diag').then(({ok, data}) => {
+      if (!ok || !data) { $('diag-pre').textContent = '读取失败'; return; }
+      $('diag-pre').textContent =
+        `堆内存 free=${(data.free_heap/1024).toFixed(1)}KB min=${(data.min_heap/1024).toFixed(1)}KB\n\n` +
+        (data.logs || '(无日志)');
+    });
+  }
+}
+
+function togglePass() {
+  const box = $('pass-box');
+  box.classList.toggle('hide');
+}
+
+function doChangePass() {
+  const u = $('pass-user').value.trim();
+  const p = $('pass-new').value;
+  $('pass-err').textContent = '';
+  if (!u)   { $('pass-err').textContent = '用户名不能为空'; return; }
+  if (p.length < 4) { $('pass-err').textContent = '密码至少 4 位'; return; }
+  api('/api/password', {method:'POST', headers:{'Content-Type':'application/json'},
+                        body: JSON.stringify({username:u, password:p})}).then(r => {
+    if (r.ok) { $('pass-err').style.color = 'var(--ok)';
+                $('pass-err').textContent = '已保存，刷新页面后用新凭据登录';
+                setTimeout(() => location.reload(), 1200); }
+    else { $('pass-err').style.color = 'var(--err)';
+           $('pass-err').textContent = (r.data && r.data.error) || '保存失败'; }
+  });
+}
+
+['in-vset','in-iset'].forEach(id => {
+  $(id).addEventListener('focus', () => editing = true);
+  $(id).addEventListener('blur',  () => editing = false);
+});
+
+refresh();
+timer = setInterval(refresh, 1500);
+</script>
+</body>
+</html>

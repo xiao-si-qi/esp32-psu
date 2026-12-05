@@ -152,3 +152,20 @@ bool app_state_output_on(void)
     xSemaphoreGive(s_lock);
     return v;
 }
+
+void app_state_set_output(bool on)
+{
+    if (s_lock == NULL) return;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_state.output_on = on;
+    xSemaphoreGive(s_lock);
+}
+
+void app_state_set_setpoints(float v_set, float i_set)
+{
+    if (s_lock == NULL) return;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_state.v_set = v_set;
+    s_state.i_set = i_set;
+    xSemaphoreGive(s_lock);
+}

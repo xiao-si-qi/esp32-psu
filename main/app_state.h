@@ -84,6 +84,16 @@ typedef struct {
 
 void app_state_set_psu(const app_state_psu_t *psu);
 
+/**
+ * @brief 只更新输出开关。
+ *
+ * 控制命令写入后立刻回读确认，结果直接落在这里，避免"上报的还是上一轮旧值"。
+ */
+void app_state_set_output(bool on);
+
+/** @brief 只更新设定值（回读确认过的）。 */
+void app_state_set_setpoints(float v_set, float i_set);
+
 /* 便捷访问器（内部同样加锁） */
 bool app_state_wifi_connected(void);
 bool app_state_mqtt_connected(void);

@@ -131,6 +131,13 @@ static void poller_task(void *arg)
     }
 }
 
+void poller_refresh_now(void)
+{
+    /* 控制命令执行后调用：立刻读一次真值并写进 app_state，
+     * 这样紧接着的 mqtt_publish_status() 发的是新状态而不是上一轮的旧值。 */
+    poll_once();
+}
+
 esp_err_t poller_start(void)
 {
     return (xTaskCreate(poller_task, "poller", TASK_STACK_POLLER, NULL,

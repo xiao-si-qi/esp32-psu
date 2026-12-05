@@ -19,6 +19,7 @@
 #include "mqtt_manager.h"
 #include "poller.h"
 #include "psu.h"
+#include "web_server.h"
 #include "wifi_manager.h"
 
 static const char *TAG = "main";
@@ -51,6 +52,13 @@ void app_main(void)
     ESP_ERROR_CHECK(poller_start());
     /* 版本检查任务：先等网络与对时，之后周期性查 GitHub releases */
     ESP_ERROR_CHECK(fw_update_start());
+
+    /* 网页先起来：Wi-Fi 没连上也能通过 USB 串口看到的 IP 之后访问 */
+    const esp_err_t web_err = web_server_start();
+    if (web_err != ESP_OK) {
+        /* 网页不可用不该影响抄表与 MQTT 上报 */
+        ESP_LOGW(TAG, "网页服务启动失败 (%s)", esp_err_to_name(web_err));
+    }
 
     ESP_LOGI(TAG, "初始化完成");
 }

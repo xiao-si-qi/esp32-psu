@@ -29,6 +29,7 @@
 #include "log_buffer.h"
 #include "mqtt_manager.h"
 #include "mqtt_settings.h"
+#include "poller.h"
 #include "ota_remote.h"
 #include "psu.h"
 #include "time_sync.h"
@@ -689,6 +690,7 @@ static void handle_ha_cmd(const char *object, const char *payload)
         const bool on = (strcasecmp(payload, "ON") == 0);
         err = psu_set_output(on, &fault);
         if (err == ESP_OK) {
+            app_state_set_output(on);   /* 已回读确认，先落状态再上报 */
             app_state_set_last_event(on ? "output_on" : "output_off");
             mqtt_publish_event(on ? "output_on" : "output_off");
         } else if (err == ESP_ERR_INVALID_STATE) {
@@ -700,12 +702,18 @@ static void handle_ha_cmd(const char *object, const char *payload)
         const float v = strtof(payload, NULL);
         err = psu_set_voltage(v, &fault);
         if (err == ESP_OK) {
+            app_state_t cur;
+            app_state_snapshot(&cur);
+            app_state_set_setpoints(cur.v_set >= 0.0f ? (v > PSU_MAX_VOLTAGE ? PSU_MAX_VOLTAGE : v) : v, cur.i_set);
             mqtt_publish_event("vset_applied");
         }
     } else if (strcmp(object, "iset") == 0) {
         const float a = strtof(payload, NULL);
         err = psu_set_current(a, &fault);
         if (err == ESP_OK) {
+            app_state_t cur;
+            app_state_snapshot(&cur);
+            app_state_set_setpoints(cur.v_set, a > PSU_MAX_CURRENT ? PSU_MAX_CURRENT : a);
             mqtt_publish_event("iset_applied");
         }
     } else if (strcmp(object, "update") == 0) {
@@ -740,7 +748,15 @@ static void handle_ha_cmd(const char *object, const char *payload)
         snprintf(msg, sizeof(msg), "%s 失败: %s", object, modbus_fault_name(fault));
         mqtt_publish_diag(msg);
     } else {
-        /* 立即回读并上报，HA 界面不用等下一轮轮询 */
+        /*
+         * 先把真实状态读回来，再上报。
+         *
+         * 直接 publish 会发出"上一轮轮询的旧状态"，HA 的开关先乐观跳到新状态、
+         * 又被这条旧值拉回去、等下一次轮询才跳上来 —— 表现为"先关再开"抖一下。
+         * 读一次真值（几十毫秒）就能让 HA 一步到位。
+         */
+        /* 状态已在上面按回读结果更新；这里再尽力刷一次其它量，失败也不影响开关 */
+        poller_refresh_now();
         mqtt_publish_status();
     }
 }
@@ -786,6 +802,20 @@ static void handle_cmd(const char *data, int len)
             ota_remote_start(jurl->valuestring, cJSON_IsString(jver) ? jver->valuestring : NULL);
         } else {
             ota_remote_check_manifest();
+        }
+    } else if (strcmp(cmd, "fw_check") == 0) {
+        /* Switchyard / HA 都能用手动触发一次版本检查 */
+        ESP_LOGI(TAG, "手动触发版本检查");
+        fw_update_check_now();
+    } else if (strcmp(cmd, "fw_install") == 0) {
+        /* 手动升级到已知的最新版本（和 HA update 实体点"安装"等价） */
+        if (!fw_update_available()) {
+            ESP_LOGW(TAG, "没有已知的新版本，先 fw_check 一次");
+            mqtt_publish_diag("没有可用的新固件");
+        } else {
+            ESP_LOGW(TAG, "手动升级到 %s", fw_update_latest());
+            mqtt_publish_event("ota_start");
+            ota_remote_start(fw_update_url(), fw_update_latest());
         }
     } else if (strcmp(cmd, "log") == 0) {
         publish_log();
