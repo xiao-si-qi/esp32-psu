@@ -87,8 +87,15 @@
  * esp32-psu-<版本>.bin，发版脚本在 README 里）。
  */
 #define APP_FW_REPO                  "xiao-si-qi/esp32-psu"
-#define APP_FW_RELEASES_URL          "https://github.com/" APP_FW_REPO "/releases/latest"
-#define APP_FW_ASSET_URL_FMT         "https://github.com/" APP_FW_REPO "/releases/download/%s/esp32-psu-%s.bin"
+/* 用 API 而不是 /releases/latest 的重定向：
+ * esp_http_client 在 disable_auto_redirect 下拿不到 Location 头（实测返回
+ * "重定向缺少 Location 头"），而 API 是直接 200。
+ * tag_name 在 JSON 开头几百字节内就会出现，只读前一小段就够，不必完整解析
+ * —— 完整的 releases JSON 带发布说明，几 KB，ESP32 上容易读到一半被截断。 */
+#define APP_FW_RELEASES_URL          "https://api.github.com/repos/" APP_FW_REPO "/releases/latest"
+/* 注意：release 的 tag 是 v0.2.0（带 v），资源文件名是 esp32-psu-0.2.0.bin（不带 v）。
+ * 两个 %s 分别吃"去 v 的版本号"，所以路径里要自己补上 v。 */
+#define APP_FW_ASSET_URL_FMT         "https://github.com/" APP_FW_REPO "/releases/download/v%s/esp32-psu-%s.bin"
 #define APP_FW_CHECK_INTERVAL_S      (6 * 3600)   /* 6 小时查一次，够用且不打扰 GitHub */
 
 /*

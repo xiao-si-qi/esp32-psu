@@ -82,41 +82,87 @@ static bool tag_from_location(const char *location, char *out, size_t out_len)
     return out[0] != '\0';
 }
 
+/**
+ * @brief 从 API 响应的开头找 "tag_name":"v0.2.0"。
+ *
+ * 只看前 RELEASE_HEAD_BYTES 字节：tag_name 在 JSON 里出现得很早，
+ * 后面的 assets / body 可能很长，没必要读全。
+ */
+#define RELEASE_HEAD_BYTES 1536
+
+static bool tag_from_json_head(const char *body, size_t len, char *out, size_t out_len)
+{
+    static const char k_key[] = "\"tag_name\"";
+    const char *p = strstr(body, k_key);
+    if (p == NULL || (size_t)(p - body) >= len) {
+        return false;
+    }
+    p = strchr(p + (sizeof(k_key) - 1), ':');
+    if (p == NULL) {
+        return false;
+    }
+    p++;
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    if (*p != '"') {
+        return false;
+    }
+    p++;
+    const char *end = strchr(p, '"');
+    if (end == NULL) {
+        return false;
+    }
+    size_t n = (size_t)(end - p);
+    if (n == 0 || n >= out_len) {
+        return false;
+    }
+    memcpy(out, p, n);
+    out[n] = '\0';
+    return true;
+}
+
 static bool fetch_latest_tag(char *out, size_t out_len)
 {
     esp_http_client_config_t config = {
         .url = APP_FW_RELEASES_URL,
         .timeout_ms = FW_CHECK_HTTP_TIMEOUT_MS,
         .crt_bundle_attach = esp_crt_bundle_attach,
-        /* 不跟跳转：我们要的就是 302 的 Location 头 */
-        .disable_auto_redirect = true,
         .buffer_size = 1024,
-        /* GitHub 对空 UA 的请求不友好，给个明确的 */
         .user_agent = "esp32-psu",
     };
-
     esp_http_client_handle_t client = esp_http_client_init(&config);
     if (client == NULL) {
         return false;
     }
+    /* GitHub 对未认证请求也要求 Accept 版本头，否则可能收到 403 */
+    esp_http_client_set_header(client, "Accept", "application/vnd.github+json");
 
+    static char body[RELEASE_HEAD_BYTES + 1];
+    int total = 0;
     bool ok = false;
+
     if (esp_http_client_open(client, 0) == ESP_OK) {
         esp_http_client_fetch_headers(client);
         const int status = esp_http_client_get_status_code(client);
-        if (status >= 300 && status < 400) {
-            char *location = NULL;
-            if (esp_http_client_get_header(client, "Location", &location) == ESP_OK &&
-                location != NULL) {
-                ok = tag_from_location(location, out, out_len);
-                if (!ok) {
-                    ESP_LOGW(TAG, "Location 里取不到 tag: %s", location);
+        if (status == 200) {
+            while (total < RELEASE_HEAD_BYTES) {
+                const int n = esp_http_client_read(client, body + total, RELEASE_HEAD_BYTES - total);
+                if (n <= 0) {
+                    break;
                 }
-            } else {
-                ESP_LOGW(TAG, "重定向缺少 Location 头");
+                total += n;
+            }
+            body[total] = '\0';
+            ok = tag_from_json_head(body, (size_t)total, out, out_len);
+            if (!ok) {
+                ESP_LOGW(TAG, "响应前 %d 字节里没找到 tag_name", total);
             }
         } else {
-            ESP_LOGW(TAG, "release 查询返回 %d（期望 3xx 重定向）", status);
+            ESP_LOGW(TAG, "release 查询返回 HTTP %d", status);
+            if (status == 403 || status == 429) {
+                ESP_LOGW(TAG, "可能是 GitHub 限流（未认证 60 次/小时），拉长检查间隔或改用 HA 侧查询");
+            }
         }
     } else {
         ESP_LOGW(TAG, "连不上 " APP_FW_RELEASES_URL);

@@ -122,6 +122,77 @@ I psu: 探测到波特率 115200（接法对调，型号=0x3B06 版本=0x0006）
 - 打开输出前**先回读 V-SET/I-SET**：超上限直接拒绝，并写一条 `diag`
 - 保护触发立刻发 MQTT 事件（不等下一轮轮询）
 
+## 固件更新（HA 的 update 实体）
+
+设备通过 MQTT Discovery 注册一个标准的 HA `update` 实体（`device_class: firmware`）。
+
+HA 的 update 实体**不会主动去查任何地方**，它只比较两个值：
+
+```
+已安装版本  <- state_topic + value_template      (state 里的 agent_fw)
+最新版本    <- latest_version_topic + value_template
+不同 => 提示"有可用更新"，点安装 => 向 command_topic 发 INSTALL
+```
+
+所以"最新版本是多少"必须有人喂给 HA。推荐做法是**让 HA 去查、设备只执行**：
+
+```yaml
+# configuration.yaml（或 packages/ 下单独一个文件）
+rest:
+  - resource: "https://api.github.com/repos/xiao-si-qi/esp32-psu/releases/latest"
+    scan_interval: 21600              # 6 小时；GitHub 未认证限流 60 次/小时
+    headers:
+      Accept: "application/vnd.github+json"
+      User-Agent: "home-assistant-psu-updater"
+    sensor:
+      - name: "PSU 最新固件"
+        object_id: psu_latest_firmware
+        unique_id: psu_latest_firmware
+        icon: mdi:chip
+        value_template: "{{ (value_json.tag_name | default('0.0.0')) | regex_replace('^v', '') }}"
+        json_attributes:
+          - assets
+
+automation:
+  - id: psu_push_latest_firmware
+    alias: "可调电源：推送最新固件版本"
+    mode: single
+    triggers:
+      - trigger: state
+        entity_id: sensor.psu_latest_firmware
+        not_to: [unknown, unavailable]
+    actions:
+      - variables:
+          assets: "{{ state_attr('sensor.psu_latest_firmware', 'assets') or [] }}"
+          bin: "{{ assets | selectattr('name', 'match', 'esp32-psu-.*\\.bin$') | list }}"
+      - action: mqtt.publish
+        data:
+          topic: "switchyard/psu_001/update/in"
+          retain: true
+          payload: >-
+            {{ {'latest': trigger.to_state.state,
+                'url': (bin[0].browser_download_url if bin | count > 0 else '')} | to_json }}
+```
+
+`retain: true` 让设备离线期间错过的版本在重连时补收到。
+设备收到后自行比对版本、更新 `switchyard/psu_001/update`，HA 的 update 实体随即变化。
+
+### 也可以让设备自己查
+
+`app_config.h` 里把 `APP_FW_SELF_CHECK` 置 1，设备会自己请求 GitHub API：
+
+- 只读响应**前 1536 字节**找 `"tag_name"`，不完整解析 JSON
+  （完整 releases JSON 带发布说明，几 KB，ESP32 上容易读到一半被截断）
+- 不跟 `/releases/latest` 的重定向：`esp_http_client` 在 `disable_auto_redirect`
+  下拿不到 `Location` 头（实测报"重定向缺少 Location 头"）
+
+代价是每台设备都要独立访问 GitHub，国内网络下不一定通，所以默认关闭。
+
+### 安装过程
+
+点"安装"后设备走既有的 `ota_remote`：下载 → 写非活动分区 → 校验 →
+切启动分区 → 重启。双分区，失败可回滚。
+
 ## 寄存器表（协议 V2.1）
 
 | 地址 | 名称 | R/W | 换算 | 单位 |
@@ -178,6 +249,7 @@ I psu: 探测到波特率 115200（接法对调，型号=0x3B06 版本=0x0006）
 - [x] 现场联调：波特率 115200、从站地址 1，写入/开关/限幅全部实测通过
 - [ ] 网页配置界面（WiFi / MQTT / 设定值），现用 `secrets.h` 编译烧录
 - [x] TX/RX 接反自动纠正（启动时两种接法各扫一遍）
+- [x] HA 的固件更新实体（update），支持 HA 侧查 GitHub
 - [ ] 保护阈值（OVP/OCP/OTP）暴露为 HA number 实体
 - [ ] 确认 `0x0050` 保护组是否可写（文档给了地址，未实测）
 
