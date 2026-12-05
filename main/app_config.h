@@ -167,8 +167,14 @@
  * 对不上时用 PSU_BAUD_AUTOSCAN 在 9600/19200/115200 之间试。
  */
 #define PSU_UART_PORT                UART_NUM_1
-#define PSU_PIN_TX                   4
-#define PSU_PIN_RX                   5
+/*
+ * 接在右排相邻的两个脚上（GPIO4/GPIO5 分列左右两排，接线要跨整块板）：
+ *   GPIO5 输出 → 电源 RX
+ *   GPIO6 输入 ← 电源 TX
+ * 两者都不是 strapping 脚；注意 GPIO8 已被板载 LED 占用、GPIO9 是 BOOT 脚。
+ */
+#define PSU_PIN_TX                   5
+#define PSU_PIN_RX                   6
 #define PSU_BAUD_RATE                9600
 #define PSU_BAUD_AUTOSCAN            1       /* 启动时若读不通，自动换波特率重试 */
 

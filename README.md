@@ -57,8 +57,8 @@ idf.py -p /dev/ttyUSB0 flash monitor
 
 | ESP32-C3 | 电源侧 | 说明 |
 |---|---|---|
-| GPIO4 | RX（电源的 TX） | 交叉 |
-| GPIO5 | TX（电源的 RX） | 交叉 |
+| GPIO5 | RX（电源的 TX） | 交叉 |
+| GPIO6 | TX（电源的 RX） | 交叉 |
 | GND | GND | **必须共地** |
 
 > 若电源侧是 5V TTL，必须加电平转换（如 TXS0108）或分压，**不能直连**。
@@ -88,7 +88,7 @@ idf.py -p /dev/ttyUSB0 flash monitor
 | 外部温度 | 未接时读 **8888**（→888.8℃） | 哨兵值，固件按越界报 null |
 | 输入电压 | ≈19.6 V | 实测 |
 
-接线**必须交叉**：`GPIO4(TX) → 电源 RX`、`GPIO5(RX) ← 电源 TX`、**共地**。
+接线**必须交叉**：`GPIO5(TX) → 电源 RX`、`GPIO6(RX) ← 电源 TX`、**共地**。
 接反时的现象是"所有波特率都无应答"，很容易误判成设备没上电。
 
 ## HA 里的实体
