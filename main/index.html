@@ -113,7 +113,14 @@
 </div>
 
 <div class="card">
-  <div style="display:flex;gap:8px;flex-wrap:wrap">
+  <div class="label" style="margin-bottom:8px">固件</div>
+  <div class="row" style="margin-top:0">
+    <span class="label" style="flex:1" id="fw-line">—</span>
+    <button class="ghost" onclick="checkFw()" id="btn-check">检查更新</button>
+    <button class="ghost" onclick="installFw()" id="btn-install" disabled>升级</button>
+  </div>
+  <div class="err" id="fw-msg"></div>
+  <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">
     <button class="ghost" onclick="toggleDiag()">诊断信息</button>
     <button class="ghost" onclick="togglePass()">修改密码</button>
   </div>
@@ -195,6 +202,9 @@ function render() {
   $('range-hint').textContent =
     `范围 ${s.v_min}~${s.v_max} V / ${s.i_min}~${s.i_max} A`;
 
+  $('fw-line').textContent = FW ? `当前 v${FW.installed}，最新 v${FW.latest}`
+                                : `当前 v${s.fw}`;
+
   $('foot').innerHTML =
     `固件 v${s.fw} · ${s.ip} · 信号 ${s.rssi} dBm<br>` +
     `串口 ${s.baud} bps · ${s.wiring}${s.wiring_swapped ? '（已自动纠正接反）' : ''}<br>` +
@@ -228,6 +238,46 @@ function postControl(body) {
     else { editing = false; refresh(); }
   }).catch(() => { $('ctl-err').textContent = '网络错误'; })
     .finally(() => { busy = false; $('btn-power').disabled = false; });
+}
+
+let FW = null;
+
+function checkFw() {
+  const btn = $('btn-check');
+  btn.disabled = true;
+  $('fw-msg').style.color = 'var(--dim)';
+  $('fw-msg').textContent = '正在查询…（最长约十几秒）';
+  api('/api/update', {method:'POST', headers:{'Content-Type':'application/json'},
+                      body: JSON.stringify({action:'check'})}).then(r => {
+    btn.disabled = false;
+    if (!r.ok || !r.data) { $('fw-msg').style.color = 'var(--err)';
+                            $('fw-msg').textContent = '查询失败（可能是设备连不上 GitHub）'; return; }
+    FW = r.data;
+    $('fw-line').textContent = `当前 v${r.data.installed}，最新 v${r.data.latest}`;
+    if (r.data.available) {
+      $('fw-msg').style.color = 'var(--warn)';
+      $('fw-msg').textContent = `发现 v${r.data.latest}，可点"升级"`;
+      $('btn-install').disabled = false;
+    } else {
+      $('fw-msg').style.color = 'var(--ok)';
+      $('fw-msg').textContent = '已是最新版本';
+      $('btn-install').disabled = true;
+    }
+  }).catch(() => { btn.disabled = false; $('fw-msg').textContent = '网络错误'; });
+}
+
+function installFw() {
+  if (!FW || !FW.available) return;
+  if (!confirm(`确认升级到 v${FW.latest}？设备会重启，输出会中断。`)) return;
+  $('btn-install').disabled = true;
+  $('fw-msg').style.color = 'var(--warn)';
+  $('fw-msg').textContent = '升级已开始，设备将在下载完成后自动重启…';
+  api('/api/update', {method:'POST', headers:{'Content-Type':'application/json'},
+                      body: JSON.stringify({action:'install'})}).then(r => {
+    if (!r.ok) { $('fw-msg').style.color = 'var(--err)';
+                 $('fw-msg').textContent = (r.data && r.data.error) || '启动升级失败';
+                 $('btn-install').disabled = false; }
+  });
 }
 
 function toggleDiag() {

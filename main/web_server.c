@@ -17,6 +17,8 @@
 #include "app_state.h"
 #include "auth_settings.h"
 #include "device_settings.h"
+#include "fw_update.h"
+#include "ota_remote.h"
 #include "log_buffer.h"
 #include "mqtt_manager.h"
 #include "poller.h"
@@ -377,6 +379,71 @@ static esp_err_t api_password_handler(httpd_req_t *req)
     return ESP_OK;
 }
 
+/**
+ * @brief 网页里手动检查/安装固件。
+ *
+ * 与 HA 的 update 实体、MQTT 的 fw_check/fw_install 是同一套底层：
+ *   check   -> fw_update_check_now()（设备自己查一次 GitHub）
+ *   install -> ota_remote_start() 下载写入非活动分区
+ *
+ * check 会阻塞到查询结束（受 HTTP 超时约束，最长十几秒），
+ * 所以前端要显示"检查中"。局域网内点这个按钮的人是主动触发的，能接受。
+ */
+static esp_err_t api_update_handler(httpd_req_t *req)
+{
+    if (!require_auth(req)) {
+        return ESP_OK;
+    }
+    char body[128];
+    if (read_body(req, body, sizeof(body)) <= 0) {
+        send_error(req, 400, "请求体为空");
+        return ESP_OK;
+    }
+    cJSON *root = cJSON_Parse(body);
+    const cJSON *jact = root ? cJSON_GetObjectItemCaseSensitive(root, "action") : NULL;
+    if (!cJSON_IsString(jact)) {
+        cJSON_Delete(root);
+        send_error(req, 400, "需要 action: check / install");
+        return ESP_OK;
+    }
+    const bool want_install = (strcmp(jact->valuestring, "install") == 0);
+    cJSON_Delete(root);
+
+    if (want_install) {
+        if (!fw_update_available()) {
+            send_error(req, 400, "没有已知的新版本，请先检查更新");
+            return ESP_OK;
+        }
+        const esp_err_t err = ota_remote_start(fw_update_url(), fw_update_latest());
+        if (err != ESP_OK) {
+            send_error(req, 400, err == ESP_ERR_INVALID_STATE ? "已有升级在进行" : "启动升级失败");
+            return ESP_OK;
+        }
+        ESP_LOGW(TAG, "网页触发升级到 %s", fw_update_latest());
+        send_json(req, "{\"ok\":true,\"started\":true}");
+        return ESP_OK;
+    }
+
+    /* check */
+    fw_update_check_now();
+    cJSON *out = cJSON_CreateObject();
+    if (out == NULL) {
+        send_error(req, 500, "内存不足");
+        return ESP_OK;
+    }
+    cJSON_AddBoolToObject(out, "ok", true);
+    cJSON_AddStringToObject(out, "installed", esp_app_get_description()->version);
+    cJSON_AddStringToObject(out, "latest", fw_update_latest());
+    cJSON_AddBoolToObject(out, "available", fw_update_available());
+    char *json = cJSON_PrintUnformatted(out);
+    cJSON_Delete(out);
+    if (json != NULL) {
+        send_json(req, json);
+        cJSON_free(json);
+    }
+    return ESP_OK;
+}
+
 /** 诊断信息：排障时最有用的一屏。 */
 static esp_err_t api_diag_handler(httpd_req_t *req)
 {
@@ -421,7 +488,7 @@ esp_err_t web_server_start(void)
     }
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-    config.max_uri_handlers = 10;
+    config.max_uri_handlers = 12;
     config.stack_size = 8192;
     config.lru_purge_enable = true;
 
@@ -434,6 +501,7 @@ esp_err_t web_server_start(void)
         {.uri = "/api/control",  .method = HTTP_POST, .handler = api_control_handler},
         {.uri = "/api/password", .method = HTTP_POST, .handler = api_password_handler},
         {.uri = "/api/diag",     .method = HTTP_GET,  .handler = api_diag_handler},
+        {.uri = "/api/update",   .method = HTTP_POST, .handler = api_update_handler},
     };
     for (size_t i = 0; i < sizeof(routes) / sizeof(routes[0]); i++) {
         ESP_RETURN_ON_ERROR(httpd_register_uri_handler(server, &routes[i]),
