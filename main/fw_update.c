@@ -207,10 +207,22 @@ static void check_once(void)
 {
     const char *installed = esp_app_get_description()->version;
 
-    char tag[32] = {0};
-    if (!fetch_latest_tag(tag, sizeof(tag))) {
+    char raw_tag[32] = {0};
+    if (!fetch_latest_tag(raw_tag, sizeof(raw_tag))) {
         ESP_LOGW(TAG, "版本检查失败，下轮再试");
         return;
+    }
+
+    /*
+     * 统一去掉前缀 v。
+     *
+     * HA 的 update 实体是把 latest 和 installed（固件版本号，如 "0.3.4"）
+     * 直接按字符串比较的：如果这里存成 "v0.3.4"，装完以后 installed 变成
+     * "0.3.4"，两者仍然不等，HA 就会一直显示"有可用更新"。必须归一化。
+     */
+    const char *tag = raw_tag;
+    if (*tag == 'v' || *tag == 'V') {
+        tag++;
     }
 
     const int cmp = compare_version(tag, installed);

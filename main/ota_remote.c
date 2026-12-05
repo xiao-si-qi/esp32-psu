@@ -29,6 +29,7 @@ static const char *TAG = "ota";
 #define OTA_TASK_STACK   6144
 #define OTA_TASK_PRIO    4
 #define OTA_RECV_TIMEOUT_MS 15000
+#define OTA_MAX_REDIRECTS        4
 
 static volatile bool s_busy = false;
 static char s_url[256];
@@ -82,18 +83,50 @@ static void ota_task(void *arg)
         return;
     }
 
-    esp_err_t err = esp_http_client_open(client, 0);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "打开连接失败: %s", esp_err_to_name(err));
-        report("ota_connect_failed", -1);
-        esp_http_client_cleanup(client);
-        s_busy = false;
-        vTaskDelete(NULL);
-        return;
+    /*
+     * 手动读流这条路径不会自动跟随重定向 —— 自动跟随只在
+     * esp_http_client_perform() 里实现，而 OTA 必须自己分块写 flash，
+     * 只能用 open/read。GitHub 的 release 下载会先 302 到 CDN，
+     * 所以这里必须自己把 3xx 处理掉。
+     */
+    esp_err_t err = ESP_FAIL;
+    int status = 0;
+    int content_len = 0;
+    for (int hop = 0; hop <= OTA_MAX_REDIRECTS; hop++) {
+        err = esp_http_client_open(client, 0);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "打开连接失败: %s", esp_err_to_name(err));
+            report("ota_connect_failed", -1);
+            esp_http_client_cleanup(client);
+            s_busy = false;
+            vTaskDelete(NULL);
+            return;
+        }
+        content_len = esp_http_client_fetch_headers(client);
+        status = esp_http_client_get_status_code(client);
+
+        if (status >= 300 && status < 400) {
+            if (hop == OTA_MAX_REDIRECTS) {
+                ESP_LOGE(TAG, "重定向次数超过 %d 次，放弃", OTA_MAX_REDIRECTS);
+                break;
+            }
+            /* set_redirection 会从上一个响应里取出 Location 作为新 URL */
+            if (esp_http_client_set_redirection(client) != ESP_OK) {
+                ESP_LOGE(TAG, "HTTP %d 但拿不到 Location，无法跟随", status);
+                break;
+            }
+            char redir[192] = {0};
+            if (esp_http_client_get_url(client, redir, sizeof(redir)) == ESP_OK) {
+                ESP_LOGI(TAG, "跟随重定向 %d -> %s", hop + 1, redir);
+            } else {
+                ESP_LOGI(TAG, "跟随重定向 %d", hop + 1);
+            }
+            esp_http_client_close(client);
+            continue;
+        }
+        break;
     }
 
-    const int content_len = esp_http_client_fetch_headers(client);
-    const int status = esp_http_client_get_status_code(client);
     if (status != 200) {
         ESP_LOGE(TAG, "HTTP %d（检查 URL / public_url 配置）", status);
         report("ota_http_error", status);
@@ -273,6 +306,8 @@ void ota_remote_check_manifest(void)
         .timeout_ms = 10000,
         .crt_bundle_attach = esp_crt_bundle_attach,
         .buffer_size = 2048,
+        /* 这条走 perform()，能自动跟随重定向 */
+        .max_redirection_count = 4,
     };
     esp_http_client_handle_t client = esp_http_client_init(&config);
     if (client == NULL) {

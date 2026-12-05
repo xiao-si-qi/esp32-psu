@@ -16,6 +16,7 @@
 #include "app_state.h"
 #include "fw_update.h"
 #include "leds.h"
+#include "log_buffer.h"
 #include "mqtt_manager.h"
 #include "poller.h"
 #include "psu.h"
@@ -32,6 +33,9 @@ void app_main(void)
     if (running != NULL) {
         ESP_LOGI(TAG, "运行分区: %s @ 0x%05lx", running->label, (unsigned long)running->address);
     }
+
+    /* 日志环形缓冲必须最早安装，否则后面的启动日志都抓不到 */
+    log_buffer_init();
 
     ESP_ERROR_CHECK(app_state_init());
     app_state_set_last_event("device_boot");
