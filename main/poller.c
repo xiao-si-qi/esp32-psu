@@ -76,14 +76,6 @@ static void poll_once(void)
         const bool failed = (count >= PSU_COMM_FAIL_THRESHOLD);
         app_state_set_comm_fail(failed, count);
 
-        /*
-         * 持续故障就重新探测：电源可能重新上电了、或者线刚被接好。
-         * 每 30 次失败（约 60 秒）重扫一次，成功就自动恢复，不用重启设备。
-         */
-        if (failed && (count % 30) == 0) {
-            psu_rescan();
-        }
-
         /* 故障时日志限流：5 分钟一条，避免刷爆 log_buffer */
         const int64_t now = esp_timer_get_time() / 1000;
         if (now - s_last_log_ms > 300000) {

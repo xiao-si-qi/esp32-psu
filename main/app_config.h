@@ -204,10 +204,12 @@
  *   GPIO6 输入 ← 电源 TX
  * 两者都不是 strapping 脚；注意 GPIO8 已被板载 LED 占用、GPIO9 是 BOOT 脚。
  */
-#define PSU_PIN_TX                   5
-#define PSU_PIN_RX                   6
-#define PSU_BAUD_RATE                9600
-#define PSU_BAUD_AUTOSCAN            1       /* 启动时若读不通，自动换波特率重试 */
+#define PSU_PIN_TX                   6
+#define PSU_PIN_RX                   5
+#define PSU_BAUD_RATE                115200
+/* 接线已焊接固定（ESP32 GPIO6 -> 电源 RX，GPIO5 <- 电源 TX），
+ * 不再做开机扫描：少 3 秒启动时间，也不会再出现"探测失败就带着错配置跑"。 */
+#define PSU_BAUD_AUTOSCAN            0
 
 #define PSU_UART_RX_RING             1024
 #define PSU_UART_TX_RING             512

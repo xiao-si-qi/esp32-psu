@@ -103,204 +103,38 @@ bool psu_wiring_swapped(void)
     return s_wiring_swapped;
 }
 
-/* ======================= 链路参数（波特率 + 接法） =======================
- *
- * 踩过的坑：原来每次开机才扫一次，扫不到就用默认值一直跑。电源只要在那几百
- * 毫秒里没应答（比如刚上电、或外壳装好时电源抖了一下），设备就会带着
- * "9600 + 不翻转"的错配置跑到下次重启 —— 即使线接好了也不会自己恢复。
- *
- * 现在：
- *   1. 探测成功立刻把 {波特率, TX, RX} 存进 NVS
- *   2. 开机先用存下的参数试一次（几十毫秒），失败再全扫
- *   3. 通信故障持续 60 秒就重新扫一次（带退避），接好线能自愈
- */
-#define PSU_NVS_NS        "psu_link"
-#define PSU_NVS_KEY_BAUD  "baud"
-#define PSU_NVS_KEY_TX    "tx"
-#define PSU_NVS_KEY_RX    "rx"
-
-static const uint32_t k_scan_bauds[] = {9600, 19200, 115200, 38400, 57600, 4800};
-
-static void link_save(void)
-{
-    nvs_handle_t h;
-    if (nvs_open(PSU_NVS_NS, NVS_READWRITE, &h) != ESP_OK) {
-        return;
-    }
-    nvs_set_u32(h, PSU_NVS_KEY_BAUD, ttl_uart_baud());
-    nvs_set_i32(h, PSU_NVS_KEY_TX, s_tx_gpio);
-    nvs_set_i32(h, PSU_NVS_KEY_RX, s_rx_gpio);
-    nvs_commit(h);
-    nvs_close(h);
-}
-
-static bool link_load(uint32_t *baud, int *tx, int *rx)
-{
-    nvs_handle_t h;
-    if (nvs_open(PSU_NVS_NS, NVS_READONLY, &h) != ESP_OK) {
-        return false;
-    }
-    uint32_t b = 0;
-    int32_t t = 0, r = 0;
-    const bool ok = (nvs_get_u32(h, PSU_NVS_KEY_BAUD, &b) == ESP_OK) &&
-                    (nvs_get_i32(h, PSU_NVS_KEY_TX, &t) == ESP_OK) &&
-                    (nvs_get_i32(h, PSU_NVS_KEY_RX, &r) == ESP_OK);
-    nvs_close(h);
-    if (!ok) {
-        return false;
-    }
-    *baud = b;
-    *tx = (int)t;
-    *rx = (int)r;
-    return true;
-}
-
-/** 读型号寄存器，读通就算链路正常。 */
-static bool probe_slave(void)
-{
-    uint16_t regs[2] = {0};
-    modbus_fault_t fault = MODBUS_FAULT_NONE;
-    return modbus_read_holding_registers(PSU_SLAVE_ADDRESS, PSU_REG_MODEL, 2, regs, &fault) == ESP_OK;
-}
-
-/** 按给定参数试一次。 */
-static bool try_link(uint32_t baud, int tx, int rx)
-{
-    if (ttl_uart_set_pins(tx, rx) != ESP_OK) {
-        return false;
-    }
-    if (ttl_uart_set_baud(baud) != ESP_OK) {
-        return false;
-    }
-    return probe_slave();
-}
-
-/** 全量扫描：两种接法 × 多个波特率。成功则记录并持久化。 */
-static bool scan_full(void)
-{
-    static const struct {
-        int tx, rx;
-        const char *label;
-    } k_wiring[] = {
-        {PSU_PIN_TX, PSU_PIN_RX, "按配置"},
-        {PSU_PIN_RX, PSU_PIN_TX, "对调"},
-    };
-
-    for (size_t w = 0; w < sizeof(k_wiring) / sizeof(k_wiring[0]); w++) {
-        for (size_t i = 0; i < sizeof(k_scan_bauds) / sizeof(k_scan_bauds[0]); i++) {
-            if (!try_link(k_scan_bauds[i], k_wiring[w].tx, k_wiring[w].rx)) {
-                vTaskDelay(pdMS_TO_TICKS(20));
-                continue;
-            }
-            s_tx_gpio = k_wiring[w].tx;
-            s_rx_gpio = k_wiring[w].rx;
-            s_wiring_swapped = (w == 1);
-            if (s_wiring_swapped) {
-                ESP_LOGW(TAG, "检测到 TX/RX 接反：配置是 TX=%d RX=%d，实际可用的是 TX=%d RX=%d，已自动纠正",
-                         PSU_PIN_TX, PSU_PIN_RX, s_tx_gpio, s_rx_gpio);
-            }
-            uint16_t regs[2] = {0};
-            modbus_fault_t fault = MODBUS_FAULT_NONE;
-            modbus_read_holding_registers(PSU_SLAVE_ADDRESS, PSU_REG_MODEL, 2, regs, &fault);
-            ESP_LOGI(TAG, "探测到波特率 %u（接法%s，型号=0x%04X 版本=0x%04X）",
-                     (unsigned)k_scan_bauds[i], k_wiring[w].label, regs[0], regs[1]);
-            link_save();
-            return true;
-        }
-    }
-    return false;
-}
-
 esp_err_t psu_init(void)
 {
     ESP_RETURN_ON_ERROR(ttl_uart_init(), TAG, "TTL 串口初始化失败");
 
-    if (!PSU_BAUD_AUTOSCAN) {
-        ESP_LOGI(TAG, "从站地址=%u, 波特率=%u", PSU_SLAVE_ADDRESS, (unsigned)PSU_BAUD_RATE);
-        return ESP_OK;
-    }
-
-    /* 1) 先用上次成功的参数，省掉每次开机几秒钟的扫描 */
-    uint32_t baud = 0;
-    int tx = 0, rx = 0;
-    if (link_load(&baud, &tx, &rx) && try_link(baud, tx, rx)) {
-        s_tx_gpio = tx;
-        s_rx_gpio = rx;
-        s_wiring_swapped = (tx != PSU_PIN_TX);
-        ESP_LOGI(TAG, "沿用上次的链路参数：%u bps，TX=%d RX=%d",
-                 (unsigned)baud, tx, rx);
-        return ESP_OK;
-    }
-
-    /* 2) 没存过或存的不对了，全量扫描 */
-    if (scan_full()) {
-        return ESP_OK;
-    }
-
-    (void)ttl_uart_set_pins(PSU_PIN_TX, PSU_PIN_RX);
-    (void)ttl_uart_set_baud(PSU_BAUD_RATE);
+    /*
+     * 固定配置，不做探测。
+     *
+     * 接线已经焊死（GPIO6 -> 电源 RX，GPIO5 <- 电源 TX），波特率 115200 是实测值，
+     * 两者都不会再变。开机扫描除了多花 3 秒，还制造过一个真实故障：
+     * 电源恰好在上电时，扫描失败会带着默认值一直跑，只能靠重启恢复。
+     *
+     * 如果以后换了电源或改了它的波特率/接线，改 app_config.h 里的
+     * PSU_PIN_TX / PSU_PIN_RX / PSU_BAUD_RATE 三个宏重新编译即可。
+     */
     s_tx_gpio = PSU_PIN_TX;
     s_rx_gpio = PSU_PIN_RX;
     s_wiring_swapped = false;
-    ESP_LOGW(TAG, "波特率/接法扫描全部失败，回落到 %u / TX=%d RX=%d —— 检查接线与从站地址",
+
+    ESP_LOGI(TAG, "固定链路：%u bps，TX=GPIO%d → 电源 RX，RX=GPIO%d ← 电源 TX",
              (unsigned)PSU_BAUD_RATE, PSU_PIN_TX, PSU_PIN_RX);
-    return ESP_ERR_NOT_FOUND;
-}
-
-/** 通信故障时重新探测（轮询任务调用）。 */
-void psu_rescan(void)
-{
-    ESP_LOGW(TAG, "通信持续故障，重新探测波特率与接法");
-    if (scan_full()) {
-        return;
-    }
-    /* 仍然失败：退回配置值，别把总线留在某个奇怪的波特率上 */
-    (void)ttl_uart_set_pins(PSU_PIN_TX, PSU_PIN_RX);
-    (void)ttl_uart_set_baud(PSU_BAUD_RATE);
-    s_tx_gpio = PSU_PIN_TX;
-    s_rx_gpio = PSU_PIN_RX;
-    s_wiring_swapped = false;
-    ESP_LOGW(TAG, "重新探测仍失败");
-}
-
-esp_err_t psu_read_status(psu_status_t *out, modbus_fault_t *fault)
-{
-    ESP_RETURN_ON_FALSE(out != NULL, ESP_ERR_INVALID_ARG, TAG, "输出指针为空");
-
-    uint16_t r[PSU_BULK_COUNT] = {0};
-    const esp_err_t err = modbus_read_holding_registers(PSU_SLAVE_ADDRESS, PSU_BULK_START,
-                                                        PSU_BULK_COUNT, r, fault);
-    if (err != ESP_OK) {
-        return err;
-    }
-
-    out->v_set   = psu_raw_to_volts(r[PSU_REG_VSET]);
-    out->i_set   = psu_raw_to_amps(r[PSU_REG_ISET]);
-    out->v_out   = psu_raw_to_volts(r[PSU_REG_VOUT]);
-    out->i_out   = psu_raw_to_amps(r[PSU_REG_IOUT]);
-    out->power   = psu_raw_to_volts(r[PSU_REG_POWER]);   /* 同为 2 位小数，÷100 */
-    out->v_in    = psu_raw_to_volts(r[PSU_REG_UIN]);
-
-    /* AH / WH 都是"低 16 位在前、高 16 位在后" */
-    out->ah_mah  = ((uint32_t)r[PSU_REG_AH_H] << 16) | (uint32_t)r[PSU_REG_AH_L];
-    out->wh_mwh  = ((uint32_t)r[PSU_REG_WH_H] << 16) | (uint32_t)r[PSU_REG_WH_L];
-
-    out->out_seconds = (uint32_t)r[PSU_REG_OUT_H] * 3600UL
-                     + (uint32_t)r[PSU_REG_OUT_M] * 60UL
-                     + (uint32_t)r[PSU_REG_OUT_S];
-
-    /* 温度：1 位小数，且要按 F-C 判断单位 —— 早先误用了 ÷100 的电压换算式，
-     * 结果内部温度显示成 2.68 ℃。 */
-    out->fahrenheit = (r[PSU_REG_FC] != 0);
-    out->t_in    = psu_raw_to_celsius(r[PSU_REG_T_IN], out->fahrenheit);
-    out->t_ex    = psu_raw_to_celsius(r[PSU_REG_T_EX], out->fahrenheit);
-    out->key_locked = (r[PSU_REG_LOCK] != 0);
-    out->protect = r[PSU_REG_PROTECT];
-    out->cc_mode = (r[PSU_REG_CVCC] != 0);
-    out->output_on = (r[PSU_REG_ONOFF] != 0);
-
+    ESP_LOGI(TAG, "从站地址=%u 就绪", PSU_SLAVE_ADDRESS);
     return ESP_OK;
 }
+
+/*
+ * 写寄存器后立刻读回，实测会偶发"从站无应答"：电源收到写命令后需要一点时间
+ * 应用新值，此时紧跟着来的读请求它不应答。表现就是设一次成功、下一次超时。
+ * 所以写后留 PSU_WRITE_SETTLE_MS，并且回读失败重试几次。
+ */
+#define PSU_WRITE_SETTLE_MS   40
+#define PSU_READBACK_TRIES     3
+#define PSU_RETRY_GAP_MS      25
 
 /**
  * @brief 写后回读，带 settle 与重试。
@@ -324,6 +158,46 @@ static esp_err_t readback_with_retry(uint16_t reg, uint16_t *value, modbus_fault
         *fault = last_fault;
     }
     return ESP_FAIL;
+}
+
+esp_err_t psu_read_status(psu_status_t *out, modbus_fault_t *fault)
+{
+    ESP_RETURN_ON_FALSE(out != NULL, ESP_ERR_INVALID_ARG, TAG, "输出指针为空");
+
+    /* 一次读 0x0000~0x0013（20 个寄存器），含 F-C 温标，省掉多次往返 */
+    uint16_t r[PSU_BULK_COUNT] = {0};
+    const esp_err_t err = modbus_read_holding_registers(PSU_SLAVE_ADDRESS, PSU_BULK_START,
+                                                        PSU_BULK_COUNT, r, fault);
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    out->v_set   = psu_raw_to_volts(r[PSU_REG_VSET]);
+    out->i_set   = psu_raw_to_amps(r[PSU_REG_ISET]);
+    out->v_out   = psu_raw_to_volts(r[PSU_REG_VOUT]);
+    out->i_out   = psu_raw_to_amps(r[PSU_REG_IOUT]);
+    out->power   = psu_raw_to_volts(r[PSU_REG_POWER]);   /* 同为 2 位小数 */
+    out->v_in    = psu_raw_to_volts(r[PSU_REG_UIN]);
+
+    /* AH / WH 都是"低 16 位在前、高 16 位在后" */
+    out->ah_mah  = ((uint32_t)r[PSU_REG_AH_H] << 16) | (uint32_t)r[PSU_REG_AH_L];
+    out->wh_mwh  = ((uint32_t)r[PSU_REG_WH_H] << 16) | (uint32_t)r[PSU_REG_WH_L];
+
+    out->out_seconds = (uint32_t)r[PSU_REG_OUT_H] * 3600UL
+                     + (uint32_t)r[PSU_REG_OUT_M] * 60UL
+                     + (uint32_t)r[PSU_REG_OUT_S];
+
+    /* 温度：1 位小数，且要按 F-C 判断单位 */
+    out->fahrenheit = (r[PSU_REG_FC] != 0);
+    out->t_in    = psu_raw_to_celsius(r[PSU_REG_T_IN], out->fahrenheit);
+    out->t_ex    = psu_raw_to_celsius(r[PSU_REG_T_EX], out->fahrenheit);
+
+    out->key_locked = (r[PSU_REG_LOCK] != 0);
+    out->protect = r[PSU_REG_PROTECT];
+    out->cc_mode = (r[PSU_REG_CVCC] != 0);
+    out->output_on = (r[PSU_REG_ONOFF] != 0);
+
+    return ESP_OK;
 }
 
 esp_err_t psu_set_voltage(float volts, modbus_fault_t *fault)
